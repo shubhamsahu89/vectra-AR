@@ -1,0 +1,1766 @@
+import React, { useEffect, useRef } from 'react';
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import {
+  CHARACTERS,
+  WEAPONS,
+  SKINS,
+  STAMINA_PRESETS,
+  ARENA_HALF_SIZE,
+  CharacterId,
+  WeaponId,
+  SkinId,
+  StaminaPresetId,
+  DestructibleCover,
+  CombatantState,
+  BotArchetype,
+  createInitialArenaCover,
+  stepStamina,
+  applyCombatDamage,
+  applyCoverDamage,
+  resolveCircleAABB,
+  computeBotDecision,
+} from '../game/rules';
+import {
+  createGridTexture,
+  createBumpTexture,
+  createWeaponMesh,
+  createOperativeMesh,
+  createCoverMesh,
+} from '../game/models';
+import { soundFX } from '../game/sound';
+
+export type GameState = 'title' | 'playing' | 'paused' | 'gameover';
+export type PlayMode = 'practice' | 'multiplayer';
+
+export interface HudTelemetry {
+  hp: number;
+  maxHp: number;
+  shield: number;
+  stamina: number;
+  maxStamina: number;
+  exhausted: boolean;
+  ammo: number;
+  maxAmmo: number;
+  reloading: boolean;
+  ultimateCharge: number;
+  ultimateActive: boolean;
+  score: number;
+  eliminations: number;
+  deaths: number;
+  coverDestroyedCount: number;
+  intactCoverCount: number;
+  totalCoverCount: number;
+  activeOpponents: number;
+  connectedPeers: number;
+  wsConnected: boolean;
+  arStreamStatus: 'live-camera' | 'synthetic-ar' | 'arena-skybox';
+  killFeedText: string;
+}
+
+export interface RunSummary {
+  victory: boolean;
+  score: number;
+  bestScore: number;
+  eliminations: number;
+  coverDestroyed: number;
+  clearTimeSec: number;
+  mode: PlayMode;
+}
+
+export interface ArenaControlsRef {
+  triggerFire: () => void;
+  triggerUltimate: () => void;
+  triggerDash: () => void;
+  triggerReload: () => void;
+  switchWeapon: (w: WeaponId) => void;
+  setTouchMove: (dx: number, dz: number) => void;
+  addLookYaw: (deltaYaw: number) => void;
+  resetMatch: () => void;
+}
+
+interface ArenaCanvasProps {
+  gameState: GameState;
+  playMode: PlayMode;
+  roomCode: string;
+  playerName: string;
+  characterId: CharacterId;
+  weaponId: WeaponId;
+  skinId: SkinId;
+  maxHpSetting: number;
+  staminaPreset: StaminaPresetId;
+  botCount: number;
+  arPassthrough: boolean;
+  onWeaponChange: (w: WeaponId) => void;
+  onTelemetry: (t: HudTelemetry) => void;
+  onGameOver: (summary: RunSummary) => void;
+  controlsRef: React.MutableRefObject<ArenaControlsRef | null>;
+}
+
+const MAX_PARTICLES = 120;
+const _vec3A = new THREE.Vector3();
+const _vec3B = new THREE.Vector3();
+const _dummyObj = new THREE.Object3D();
+const _color = new THREE.Color();
+
+export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
+  gameState,
+  playMode,
+  roomCode,
+  playerName,
+  characterId,
+  weaponId,
+  skinId,
+  maxHpSetting,
+  staminaPreset,
+  botCount,
+  arPassthrough,
+  onWeaponChange,
+  onTelemetry,
+  onGameOver,
+  controlsRef,
+}) => {
+  const canvasMountRef = useRef<HTMLDivElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  const propsRef = useRef({
+    gameState,
+    playMode,
+    roomCode,
+    playerName,
+    characterId,
+    weaponId,
+    skinId,
+    maxHpSetting,
+    staminaPreset,
+    botCount,
+    arPassthrough,
+    onWeaponChange,
+    onTelemetry,
+    onGameOver,
+  });
+
+  useEffect(() => {
+    propsRef.current = {
+      gameState,
+      playMode,
+      roomCode,
+      playerName,
+      characterId,
+      weaponId,
+      skinId,
+      maxHpSetting,
+      staminaPreset,
+      botCount,
+      arPassthrough,
+      onWeaponChange,
+      onTelemetry,
+      onGameOver,
+    };
+  }, [
+    gameState,
+    playMode,
+    roomCode,
+    playerName,
+    characterId,
+    weaponId,
+    skinId,
+    maxHpSetting,
+    staminaPreset,
+    botCount,
+    arPassthrough,
+    onWeaponChange,
+    onTelemetry,
+    onGameOver,
+  ]);
+
+  const arStatusRef = useRef<'live-camera' | 'synthetic-ar' | 'arena-skybox'>('synthetic-ar');
+
+  // Manage Rear Camera Stream (`facingMode: "environment"`)
+  useEffect(() => {
+    let activeStream: MediaStream | null = null;
+    let cancelled = false;
+
+    async function syncCameraStream() {
+      if (!arPassthrough) {
+        arStatusRef.current = 'arena-skybox';
+        if (videoRef.current) {
+          videoRef.current.srcObject = null;
+        }
+        return;
+      }
+
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        arStatusRef.current = 'synthetic-ar';
+        return;
+      }
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+          audio: false,
+        });
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        activeStream = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play().catch(() => {});
+        }
+        arStatusRef.current = 'live-camera';
+      } catch {
+        // Fallback to synthetic mixed-reality optical feed when camera is denied or in headless browser
+        arStatusRef.current = 'synthetic-ar';
+      }
+    }
+
+    syncCameraStream();
+
+    return () => {
+      cancelled = true;
+      if (activeStream) {
+        activeStream.getTracks().forEach((t) => t.stop());
+      }
+    };
+  }, [arPassthrough]);
+
+  useEffect(() => {
+    const mount = canvasMountRef.current;
+    if (!mount) return;
+
+    const isSoftwareGl = (() => {
+      const gl = document.createElement('canvas').getContext('webgl2');
+      if (!gl) return true;
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+      const gpu = String(gl.getParameter(param));
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+      return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    })();
+
+    const renderer = new THREE.WebGLRenderer({
+      antialias: !isSoftwareGl,
+      alpha: true,
+      powerPreference: 'high-performance',
+    });
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.12;
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(mount.clientWidth || window.innerWidth, mount.clientHeight || window.innerHeight);
+    renderer.shadowMap.enabled = !isSoftwareGl;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.domElement.dataset.testid = 'arena-canvas';
+    mount.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+
+    const pmremGenerator = new THREE.PMREMGenerator(renderer);
+    scene.environment = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
+    pmremGenerator.dispose();
+
+    const camera = new THREE.PerspectiveCamera(
+      68,
+      (mount.clientWidth || window.innerWidth) / (mount.clientHeight || window.innerHeight),
+      0.1,
+      160
+    );
+
+    // Warm Key Light + Cool Hemisphere Fill
+    const hemiLight = new THREE.HemisphereLight(0x38bdf8, 0x0f172a, 0.85);
+    hemiLight.position.set(0, 35, 0);
+    scene.add(hemiLight);
+
+    const dirLight = new THREE.DirectionalLight(0xfffbeb, 1.55);
+    dirLight.position.set(18, 28, 16);
+    dirLight.castShadow = !isSoftwareGl;
+    if (!isSoftwareGl) {
+      dirLight.shadow.mapSize.set(1024, 1024);
+      const d = 28;
+      dirLight.shadow.camera.left = -d;
+      dirLight.shadow.camera.right = d;
+      dirLight.shadow.camera.top = d;
+      dirLight.shadow.camera.bottom = -d;
+      dirLight.shadow.camera.near = 1;
+      dirLight.shadow.camera.far = 70;
+      dirLight.shadow.bias = -0.0005;
+      dirLight.shadow.normalBias = 0.02;
+    }
+    scene.add(dirLight);
+
+    // Arena Spatial Floor Plane (semi-transparent in AR passthrough so rear camera shows through!)
+    const gridTex = createGridTexture(renderer);
+    const bumpTex = createBumpTexture();
+
+    const floorMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: gridTex,
+      roughness: 0.7,
+      metalness: 0.2,
+      transparent: true,
+      opacity: 0.88,
+    });
+    const floorMesh = new THREE.Mesh(new THREE.PlaneGeometry(ARENA_HALF_SIZE * 2, ARENA_HALF_SIZE * 2), floorMat);
+    floorMesh.rotation.x = -Math.PI / 2;
+    floorMesh.receiveShadow = true;
+    scene.add(floorMesh);
+
+    // Outdoor Natural / Tactical Perimeter Anchors (Corner Pylon Beacons + Energy Boundary Posts)
+    const pylonGroup = new THREE.Group();
+    const pylonGeo = new THREE.CylinderGeometry(0.45, 0.65, 5.5, 8);
+    const pylonMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.4, metalness: 0.75 });
+    const beaconGeo = new THREE.BoxGeometry(0.95, 0.35, 0.95);
+    const beaconMat = new THREE.MeshStandardMaterial({
+      color: 0xf59e0b,
+      emissive: 0xf59e0b,
+      emissiveIntensity: 1.6,
+    });
+
+    const corners = [
+      [-ARENA_HALF_SIZE, -ARENA_HALF_SIZE],
+      [ARENA_HALF_SIZE, -ARENA_HALF_SIZE],
+      [-ARENA_HALF_SIZE, ARENA_HALF_SIZE],
+      [ARENA_HALF_SIZE, ARENA_HALF_SIZE],
+      [0, -ARENA_HALF_SIZE],
+      [0, ARENA_HALF_SIZE],
+      [-ARENA_HALF_SIZE, 0],
+      [ARENA_HALF_SIZE, 0],
+    ];
+    for (const [cx, cz] of corners) {
+      const p = new THREE.Group();
+      const base = new THREE.Mesh(pylonGeo, pylonMat);
+      base.position.y = 2.75;
+      const top = new THREE.Mesh(beaconGeo, beaconMat);
+      top.position.y = 5.6;
+      p.add(base, top);
+      p.position.set(cx, 0, cz);
+      pylonGroup.add(p);
+    }
+    scene.add(pylonGroup);
+
+    // Title Showcase Operative Mesh (positioned on right stage during 'title')
+    const showcaseAnchor = new THREE.Group();
+    showcaseAnchor.position.set(1.65, 0, 14.8);
+    scene.add(showcaseAnchor);
+    let currentShowcaseKey = '';
+
+    // First-Person Viewmodel Weapon attached to Camera
+    const fpWeaponHolder = new THREE.Group();
+    camera.add(fpWeaponHolder);
+    scene.add(camera);
+    let currentFpWeaponKey = '';
+
+    // Destructible Cover Meshes Map
+    const coverGroup = new THREE.Group();
+    scene.add(coverGroup);
+    const coverMeshes = new Map<string, THREE.Group>();
+    let coversState: DestructibleCover[] = createInitialArenaCover();
+
+    function rebuildCoverMeshes() {
+      for (const m of coverMeshes.values()) {
+        coverGroup.remove(m);
+      }
+      coverMeshes.clear();
+
+      for (const cov of coversState) {
+        const mesh = createCoverMesh(cov.type, cov.width, cov.height, cov.depth, bumpTex);
+        mesh.position.set(cov.x, 0, cov.z);
+        coverGroup.add(mesh);
+        coverMeshes.set(cov.id, mesh);
+      }
+    }
+    rebuildCoverMeshes();
+
+    // Pooled Zero-GC Particle Ring Buffer (InstancedMesh)
+    const particleGeo = new THREE.BoxGeometry(0.18, 0.18, 0.18);
+    const particleMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    const particleInstanced = new THREE.InstancedMesh(particleGeo, particleMat, MAX_PARTICLES);
+    particleInstanced.frustumCulled = false;
+    scene.add(particleInstanced);
+
+    interface ParticleSlot {
+      active: boolean;
+      x: number;
+      y: number;
+      z: number;
+      vx: number;
+      vy: number;
+      vz: number;
+      life: number;
+      maxLife: number;
+      scale: number;
+      colorHex: number;
+    }
+    const particlePool: ParticleSlot[] = Array.from({ length: MAX_PARTICLES }, () => ({
+      active: false,
+      x: 0,
+      y: -100,
+      z: 0,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      life: 0,
+      maxLife: 1,
+      scale: 1,
+      colorHex: 0xf59e0b,
+    }));
+    let particleCursor = 0;
+
+    function spawnParticles(
+      x: number,
+      y: number,
+      z: number,
+      count: number,
+      colorHex: number,
+      speed = 6,
+      scale = 1
+    ) {
+      for (let i = 0; i < count; i++) {
+        const slot = particlePool[particleCursor];
+        particleCursor = (particleCursor + 1) % MAX_PARTICLES;
+        const theta = Math.random() * Math.PI * 2;
+        const elev = (Math.random() - 0.2) * Math.PI * 0.6;
+        const spd = speed * (0.5 + Math.random() * 0.8);
+        slot.active = true;
+        slot.x = x;
+        slot.y = y;
+        slot.z = z;
+        slot.vx = Math.cos(theta) * Math.cos(elev) * spd;
+        slot.vy = Math.sin(elev) * spd + 2.5;
+        slot.vz = Math.sin(theta) * Math.cos(elev) * spd;
+        slot.maxLife = 0.25 + Math.random() * 0.35;
+        slot.life = slot.maxLife;
+        slot.scale = scale * (0.7 + Math.random() * 0.7);
+        slot.colorHex = colorHex;
+      }
+    }
+
+    // Active Tracer Beams Pool (up to 16 beams)
+    const tracerPool: Array<{ mesh: THREE.Mesh; life: number }> = [];
+    const tracerGeo = new THREE.CylinderGeometry(0.03, 0.03, 1, 6);
+    tracerGeo.rotateX(Math.PI / 2);
+    for (let i = 0; i < 16; i++) {
+      const m = new THREE.Mesh(
+        tracerGeo,
+        new THREE.MeshBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.9 })
+      );
+      m.visible = false;
+      scene.add(m);
+      tracerPool.push({ mesh: m, life: 0 });
+    }
+    let tracerCursor = 0;
+
+    function spawnTracer(start: THREE.Vector3, end: THREE.Vector3, colorHex: number) {
+      const item = tracerPool[tracerCursor];
+      tracerCursor = (tracerCursor + 1) % tracerPool.length;
+      const dist = start.distanceTo(end);
+      item.mesh.position.copy(start).lerp(end, 0.5);
+      item.mesh.lookAt(end);
+      item.mesh.scale.set(1, 1, Math.max(0.1, dist));
+      (item.mesh.material as THREE.MeshBasicMaterial).color.setHex(colorHex);
+      (item.mesh.material as THREE.MeshBasicMaterial).opacity = 0.95;
+      item.mesh.visible = true;
+      item.life = 0.09;
+    }
+
+    // Expanding Ultimate Shockwave Ring
+    const shockwaveMesh = new THREE.Mesh(
+      new THREE.RingGeometry(0.8, 1.25, 32),
+      new THREE.MeshBasicMaterial({
+        color: 0xf59e0b,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.9,
+      })
+    );
+    shockwaveMesh.rotation.x = -Math.PI / 2;
+    shockwaveMesh.visible = false;
+    scene.add(shockwaveMesh);
+    let shockwaveTimer = 0;
+
+    // Local Player Combatant State
+    const localId = `op-${Math.random().toString(36).slice(2, 8)}`;
+    const localPlayer: CombatantState = {
+      id: localId,
+      name: propsRef.current.playerName || 'YOU',
+      isBot: false,
+      characterId: propsRef.current.characterId,
+      weaponId: propsRef.current.weaponId,
+      skinId: propsRef.current.skinId,
+      x: 0,
+      y: 0,
+      z: 18,
+      vx: 0,
+      vz: 0,
+      yaw: 0,
+      hp: propsRef.current.maxHpSetting,
+      maxHp: propsRef.current.maxHpSetting,
+      shield: 0,
+      stamina: 100,
+      maxStamina: 100,
+      exhausted: false,
+      ammo: WEAPONS[propsRef.current.weaponId].magSize,
+      maxAmmo: WEAPONS[propsRef.current.weaponId].magSize,
+      reloading: false,
+      reloadTimer: 0,
+      ultimateCharge: 100,
+      ultimateActiveTimer: 0,
+      score: 0,
+      eliminations: 0,
+      deaths: 0,
+      alive: true,
+      respawnTimer: 0,
+      telegraphTimer: 0,
+      dashTimer: 0,
+      hitFlashTimer: 0,
+    };
+
+    // Opponent Combatants (AI Bots in Practice Mode OR Remote Players in Multiplayer)
+    const opponents = new Map<string, CombatantState>();
+    const opponentMeshes = new Map<string, { group: THREE.Group; key: string }>();
+
+    function syncOpponentMesh(op: CombatantState) {
+      const key = `${op.characterId}:${op.weaponId}:${op.skinId}`;
+      let entry = opponentMeshes.get(op.id);
+      if (!entry || entry.key !== key) {
+        if (entry) scene.remove(entry.group);
+        const group = createOperativeMesh(op.characterId, op.weaponId, op.skinId, op.isBot);
+        scene.add(group);
+        entry = { group, key };
+        opponentMeshes.set(op.id, entry);
+      }
+      entry.group.visible = op.alive;
+      entry.group.position.set(op.x, op.y, op.z);
+      entry.group.rotation.y = op.yaw;
+
+      const ultRing = entry.group.getObjectByName('ultRing');
+      if (ultRing) ultRing.visible = op.ultimateActiveTimer > 0;
+
+      const telegraphBeam = entry.group.getObjectByName('telegraphBeam');
+      if (telegraphBeam) telegraphBeam.visible = op.telegraphTimer > 0.05;
+    }
+
+    function spawnPracticeBots(count: number) {
+      for (const [id, entry] of opponentMeshes.entries()) {
+        if (id.startsWith('bot-')) {
+          scene.remove(entry.group);
+          opponentMeshes.delete(id);
+          opponents.delete(id);
+        }
+      }
+
+      const archetypes: BotArchetype[] = ['rusher', 'kiter', 'orbiter'];
+      const chars: CharacterId[] = ['vanguard', 'phantom', 'bastion'];
+      const weapons: WeaponId[] = ['scattergun', 'railgun', 'carbine'];
+      const skins: SkinId[] = ['crimson_vector', 'arctic_titanium', 'emerald_viper', 'obsidian_gold'];
+      const names = ['STRIKER-01 (RUSHER)', 'WIDOW-02 (MARKSMAN)', 'AEGIS-03 (FLANKER)', 'VORTEX-04', 'APEX-05'];
+
+      for (let i = 0; i < count; i++) {
+        const id = `bot-${i + 1}`;
+        const angle = -Math.PI * 0.65 + (i / Math.max(1, count - 1 || 1)) * Math.PI * 1.3;
+        const spawnDist = 14 + (i % 2) * 4;
+        const arch = archetypes[i % archetypes.length];
+        const wId = weapons[i % weapons.length];
+        const bot: CombatantState = {
+          id,
+          name: names[i % names.length],
+          isBot: true,
+          archetype: arch,
+          characterId: chars[i % chars.length],
+          weaponId: wId,
+          skinId: skins[i % skins.length],
+          x: Math.sin(angle) * spawnDist,
+          y: 0,
+          z: -Math.cos(angle) * spawnDist * 0.65,
+          vx: 0,
+          vz: 0,
+          yaw: 0,
+          hp: propsRef.current.maxHpSetting,
+          maxHp: propsRef.current.maxHpSetting,
+          shield: 0,
+          stamina: 100,
+          maxStamina: 100,
+          exhausted: false,
+          ammo: WEAPONS[wId].magSize,
+          maxAmmo: WEAPONS[wId].magSize,
+          reloading: false,
+          reloadTimer: 0,
+          ultimateCharge: 0,
+          ultimateActiveTimer: 0,
+          score: 0,
+          eliminations: 0,
+          deaths: 0,
+          alive: true,
+          respawnTimer: 0,
+          telegraphTimer: 0,
+          dashTimer: 0,
+          hitFlashTimer: 0,
+        };
+        opponents.set(id, bot);
+        syncOpponentMesh(bot);
+      }
+    }
+
+    spawnPracticeBots(propsRef.current.botCount);
+
+    // WebSocket Client for Real-Time Local Network Multiplayer
+    let ws: WebSocket | null = null;
+    let wsConnected = false;
+    let activeRoomJoined = '';
+    let lastNetSyncTime = 0;
+
+    function connectWebSocket() {
+      try {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const url = `${proto}//${window.location.host}/ws`;
+        ws = new WebSocket(url);
+
+        ws.onopen = () => {
+          wsConnected = true;
+          joinRoomOverWs(propsRef.current.roomCode);
+        };
+
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(String(ev.data));
+            if (msg.type === 'room:init') {
+              if (Array.isArray(msg.covers)) {
+                coversState = msg.covers;
+                rebuildCoverMeshes();
+              }
+              if (Array.isArray(msg.players)) {
+                for (const p of msg.players) {
+                  if (p.id === localId) continue;
+                  opponents.set(p.id, {
+                    ...p,
+                    isBot: false,
+                    vx: 0,
+                    vz: 0,
+                    exhausted: false,
+                    ammo: 28,
+                    maxAmmo: 28,
+                    reloading: false,
+                    reloadTimer: 0,
+                    respawnTimer: 0,
+                    telegraphTimer: 0,
+                    dashTimer: 0,
+                    hitFlashTimer: 0,
+                  });
+                }
+              }
+            } else if (msg.type === 'player:joined' || msg.type === 'player:moved' || msg.type === 'player:respawned') {
+              const p = msg.player;
+              if (p && p.id !== localId) {
+                const existing = opponents.get(p.id);
+                const updated: CombatantState = {
+                  ...(existing || {
+                    isBot: false,
+                    vx: 0,
+                    vz: 0,
+                    exhausted: false,
+                    ammo: 28,
+                    maxAmmo: 28,
+                    reloading: false,
+                    reloadTimer: 0,
+                    respawnTimer: 0,
+                    telegraphTimer: 0,
+                    dashTimer: 0,
+                    hitFlashTimer: 0,
+                  }),
+                  ...p,
+                };
+                opponents.set(p.id, updated);
+                syncOpponentMesh(updated);
+              } else if (p && p.id === localId && msg.type === 'player:respawned') {
+                localPlayer.hp = p.hp;
+                localPlayer.maxHp = p.maxHp;
+                localPlayer.alive = true;
+                localPlayer.x = p.x;
+                localPlayer.z = p.z;
+              }
+            } else if (msg.type === 'player:left') {
+              const pid = msg.playerId;
+              opponents.delete(pid);
+              const meshEntry = opponentMeshes.get(pid);
+              if (meshEntry) {
+                scene.remove(meshEntry.group);
+                opponentMeshes.delete(pid);
+              }
+            } else if (msg.type === 'combat:fired') {
+              if (msg.origin && msg.dir) {
+                _vec3A.set(msg.origin.x, msg.origin.y, msg.origin.z);
+                _vec3B.set(
+                  msg.origin.x + msg.dir.x * 24,
+                  msg.origin.y + msg.dir.y * 24,
+                  msg.origin.z + msg.dir.z * 24
+                );
+                const skin = SKINS[(msg.skinId as SkinId) || 'obsidian_gold'] || SKINS.obsidian_gold;
+                spawnTracer(_vec3A, _vec3B, skin.emissiveHex);
+                soundFX.playShot((msg.weaponId as WeaponId) || 'carbine');
+              }
+            } else if (msg.type === 'player:damaged') {
+              if (msg.targetId === localId) {
+                localPlayer.hp = msg.hp;
+                localPlayer.shield = msg.shield;
+                localPlayer.alive = msg.alive;
+                cameraShakeTrauma = Math.min(1, cameraShakeTrauma + 0.45);
+              } else {
+                const op = opponents.get(msg.targetId);
+                if (op) {
+                  op.hp = msg.hp;
+                  op.shield = msg.shield;
+                  op.alive = msg.alive;
+                  syncOpponentMesh(op);
+                }
+              }
+            } else if (msg.type === 'cover:updated') {
+              const cov = coversState.find((c) => c.id === msg.coverId);
+              if (cov) {
+                cov.hp = msg.hp;
+                cov.destroyed = msg.destroyed;
+                if (msg.shatteredNow) {
+                  soundFX.playCoverShatter();
+                  spawnParticles(cov.x, 1.0, cov.z, 22, 0xf59e0b, 8, 1.3);
+                }
+              }
+            }
+          } catch {
+            // ignore
+          }
+        };
+
+        ws.onclose = () => {
+          wsConnected = false;
+        };
+      } catch {
+        wsConnected = false;
+      }
+    }
+
+    function joinRoomOverWs(room: string) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      activeRoomJoined = room;
+      ws.send(
+        JSON.stringify({
+          type: 'room:join',
+          roomId: room,
+          playerId: localId,
+          name: propsRef.current.playerName || 'OPERATIVE',
+          characterId: propsRef.current.characterId,
+          weaponId: propsRef.current.weaponId,
+          skinId: propsRef.current.skinId,
+        })
+      );
+    }
+
+    connectWebSocket();
+
+    // Input State
+    const keysPressed = new Set<string>();
+    const justPressed = new Set<string>();
+    let mouseDown = false;
+    let touchMoveX = 0;
+    let touchMoveZ = 0;
+    let fireCooldown = 0;
+    let recoilOffset = 0;
+    let cameraShakeTrauma = 0;
+    let hitstopTimer = 0;
+    let coverDestroyedCount = 0;
+    let bestScore = 0;
+    let matchStartTime = performance.now();
+    let killFeedText = 'ARENA LINK ESTABLISHED · READY FOR ENGAGEMENT';
+
+    function resetMatchState() {
+      const cfg = propsRef.current;
+      localPlayer.characterId = cfg.characterId;
+      localPlayer.weaponId = cfg.weaponId;
+      localPlayer.skinId = cfg.skinId;
+      localPlayer.maxHp = cfg.maxHpSetting;
+      localPlayer.hp = cfg.maxHpSetting;
+      localPlayer.shield = 0;
+      const preset = STAMINA_PRESETS[cfg.staminaPreset];
+      localPlayer.maxStamina = preset.maxStamina;
+      localPlayer.stamina = preset.maxStamina;
+      localPlayer.exhausted = false;
+      localPlayer.ammo = WEAPONS[cfg.weaponId].magSize;
+      localPlayer.maxAmmo = WEAPONS[cfg.weaponId].magSize;
+      localPlayer.reloading = false;
+      localPlayer.reloadTimer = 0;
+      localPlayer.ultimateCharge = 100;
+      localPlayer.ultimateActiveTimer = 0;
+      localPlayer.score = 0;
+      localPlayer.eliminations = 0;
+      localPlayer.deaths = 0;
+      localPlayer.alive = true;
+      localPlayer.x = 0;
+      localPlayer.y = 0;
+      localPlayer.z = 17;
+      localPlayer.yaw = 0;
+      coverDestroyedCount = 0;
+      matchStartTime = performance.now();
+      killFeedText = 'SECTOR CALIBRATED · ALL TARGETS LIVE';
+
+      coversState = createInitialArenaCover();
+      rebuildCoverMeshes();
+      spawnPracticeBots(cfg.botCount);
+    }
+
+    function executeReload() {
+      if (localPlayer.reloading || !localPlayer.alive) return;
+      const wSpec = WEAPONS[localPlayer.weaponId];
+      if (localPlayer.ammo >= wSpec.magSize) return;
+      localPlayer.reloading = true;
+      localPlayer.reloadTimer = wSpec.reloadTime;
+      killFeedText = `RELOADING ${wSpec.name.toUpperCase()}...`;
+    }
+
+    function executeUltimate() {
+      if (!localPlayer.alive) return;
+      if (localPlayer.ultimateCharge < 100 && localPlayer.ultimateActiveTimer <= 0) {
+        // Allow tactical overdrive activation if >= 100%
+        return;
+      }
+      const charSpec = CHARACTERS[localPlayer.characterId];
+      localPlayer.ultimateCharge = 0;
+      localPlayer.ultimateActiveTimer = charSpec.ultimateDuration;
+      soundFX.playUltimate(localPlayer.characterId);
+      cameraShakeTrauma = Math.min(1, cameraShakeTrauma + 0.55);
+      hitstopTimer = 0.045;
+
+      shockwaveMesh.position.set(localPlayer.x, 0.12, localPlayer.z);
+      shockwaveMesh.scale.set(1, 1, 1);
+      (shockwaveMesh.material as THREE.MeshBasicMaterial).color.setHex(charSpec.primaryColor);
+      shockwaveMesh.visible = true;
+      shockwaveTimer = 0.65;
+
+      if (localPlayer.characterId === 'vanguard') {
+        // EMP Nova Pulse: +60 Overshield + 90 DMG in 14m radius + shatters weakened cover
+        localPlayer.shield = Math.min(100, localPlayer.shield + 60);
+        killFeedText = 'ULTIMATE: EMP NOVA PULSE (+60 OVERSHIELD)';
+        for (const op of opponents.values()) {
+          if (!op.alive) continue;
+          const dist = Math.hypot(op.x - localPlayer.x, op.z - localPlayer.z);
+          if (dist <= 15) {
+            const dmgRes = applyCombatDamage(op, 95);
+            op.hp = dmgRes.hp;
+            op.shield = dmgRes.shield;
+            op.alive = dmgRes.alive;
+            spawnParticles(op.x, 1.2, op.z, 18, 0xf59e0b, 8, 1.2);
+            if (dmgRes.defeatedNow) {
+              localPlayer.eliminations += 1;
+              localPlayer.score += 150;
+              op.respawnTimer = 2.8;
+              soundFX.playHit(true);
+            }
+          }
+        }
+      } else if (localPlayer.characterId === 'phantom') {
+        // Chrono Overdrive: Refills Stamina & Ammo + hyper fire rate
+        localPlayer.stamina = localPlayer.maxStamina;
+        localPlayer.exhausted = false;
+        localPlayer.ammo = localPlayer.maxAmmo;
+        localPlayer.reloading = false;
+        killFeedText = 'ULTIMATE: CHRONO OVERDRIVE ACTIVE (6.0S)';
+      } else {
+        // Bastion Valkyrie Barrage: Explosive plasma strike on all visible enemies & cover
+        killFeedText = 'ULTIMATE: VALKYRIE MORTAR BARRAGE LAUNCHED';
+        for (const op of opponents.values()) {
+          if (!op.alive) continue;
+          const dmgRes = applyCombatDamage(op, 110);
+          op.hp = dmgRes.hp;
+          op.shield = dmgRes.shield;
+          op.alive = dmgRes.alive;
+          spawnParticles(op.x, 1.4, op.z, 24, 0xef4444, 10, 1.4);
+          if (dmgRes.defeatedNow) {
+            localPlayer.eliminations += 1;
+            localPlayer.score += 150;
+            op.respawnTimer = 2.8;
+            soundFX.playHit(true);
+          }
+        }
+        // Also fracture nearest 3 covers
+        for (const cov of coversState.slice(0, 3)) {
+          if (!cov.destroyed) {
+            cov.hp = 0;
+            cov.destroyed = true;
+            cov.respawnTimer = 12;
+            coverDestroyedCount += 1;
+            spawnParticles(cov.x, 1.0, cov.z, 20, 0xef4444, 9, 1.3);
+          }
+        }
+      }
+
+      if (ws && wsConnected) {
+        ws.send(
+          JSON.stringify({
+            type: 'combat:ultimate',
+            characterId: localPlayer.characterId,
+            x: localPlayer.x,
+            z: localPlayer.z,
+          })
+        );
+      }
+    }
+
+    function executeFire() {
+      if (!localPlayer.alive || localPlayer.reloading || fireCooldown > 0) return;
+      const wSpec = WEAPONS[localPlayer.weaponId];
+      const charSpec = CHARACTERS[localPlayer.characterId];
+      const skinSpec = SKINS[localPlayer.skinId];
+
+      if (localPlayer.ammo <= 0) {
+        executeReload();
+        return;
+      }
+
+      const isPhantomUlt = localPlayer.characterId === 'phantom' && localPlayer.ultimateActiveTimer > 0;
+      localPlayer.ammo = Math.max(0, localPlayer.ammo - 1);
+      fireCooldown = 1 / (wSpec.fireRate * (isPhantomUlt ? 1.65 : 1.0));
+      recoilOffset = Math.min(0.22, recoilOffset + (localPlayer.weaponId === 'carbine' ? 0.06 : 0.14));
+
+      soundFX.playShot(localPlayer.weaponId);
+
+      // Raycast along horizontal plane in front of player (with generous magnetic aim-assist cone for smooth feel!)
+      const forwardX = -Math.sin(localPlayer.yaw);
+      const forwardZ = -Math.cos(localPlayer.yaw);
+      const muzzlePos = new THREE.Vector3(
+        localPlayer.x + forwardX * 0.7,
+        1.32,
+        localPlayer.z + forwardZ * 0.7
+      );
+
+      for (let p = 0; p < wSpec.pellets; p++) {
+        const spreadAngle = (Math.random() - 0.5) * wSpec.spreadRad;
+        const shotYaw = localPlayer.yaw + spreadAngle;
+        const dirX = -Math.sin(shotYaw);
+        const dirZ = -Math.cos(shotYaw);
+
+        let closestDist = wSpec.range;
+        let hitCover: DestructibleCover | null = null;
+        let hitOpponent: CombatantState | null = null;
+
+        // Check Destructible Cover intersections along ray
+        for (const cov of coversState) {
+          if (cov.destroyed) continue;
+          const toCovX = cov.x - localPlayer.x;
+          const toCovZ = cov.z - localPlayer.z;
+          const proj = toCovX * dirX + toCovZ * dirZ;
+          if (proj > 0.5 && proj < closestDist) {
+            const perpDist = Math.abs(toCovX * dirZ - toCovZ * dirX);
+            const hitRadius = Math.max(cov.width, cov.depth) * 0.52;
+            if (perpDist <= hitRadius) {
+              closestDist = proj;
+              hitCover = cov;
+              hitOpponent = null;
+            }
+          }
+        }
+
+        // Check Opponent intersections along ray (generous 1.05m tactical hitbox for crisp responsiveness)
+        for (const op of opponents.values()) {
+          if (!op.alive) continue;
+          if (propsRef.current.playMode === 'multiplayer' && op.isBot) continue;
+          const toOpX = op.x - localPlayer.x;
+          const toOpZ = op.z - localPlayer.z;
+          const proj = toOpX * dirX + toOpZ * dirZ;
+          if (proj > 0.4 && proj < closestDist) {
+            const perpDist = Math.abs(toOpX * dirZ - toOpZ * dirX);
+            if (perpDist <= 1.05) {
+              closestDist = proj;
+              hitOpponent = op;
+              hitCover = null;
+            }
+          }
+        }
+
+        const endPos = new THREE.Vector3(
+          localPlayer.x + dirX * closestDist,
+          1.32,
+          localPlayer.z + dirZ * closestDist
+        );
+        spawnTracer(muzzlePos, endPos, skinSpec.emissiveHex);
+
+        if (hitOpponent) {
+          const dmgRes = applyCombatDamage(hitOpponent, wSpec.damage);
+          hitOpponent.hp = dmgRes.hp;
+          hitOpponent.shield = dmgRes.shield;
+          hitOpponent.alive = dmgRes.alive;
+          hitOpponent.hitFlashTimer = 0.08;
+
+          localPlayer.score += 25;
+          localPlayer.ultimateCharge = Math.min(100, localPlayer.ultimateCharge + 9);
+          spawnParticles(endPos.x, 1.3, endPos.z, 8, skinSpec.emissiveHex, 6, 0.9);
+
+          if (dmgRes.defeatedNow) {
+            localPlayer.eliminations += 1;
+            localPlayer.score += 125;
+            localPlayer.ultimateCharge = Math.min(100, localPlayer.ultimateCharge + 24);
+            hitOpponent.respawnTimer = 2.6;
+            hitstopTimer = 0.04;
+            cameraShakeTrauma = Math.min(1, cameraShakeTrauma + 0.32);
+            killFeedText = `ELIMINATED ${hitOpponent.name} (+150 PTS)`;
+            soundFX.playHit(true);
+            spawnParticles(hitOpponent.x, 1.2, hitOpponent.z, 22, 0xef4444, 9, 1.3);
+          } else {
+            soundFX.playHit(false);
+          }
+
+          if (ws && wsConnected && !hitOpponent.isBot) {
+            ws.send(
+              JSON.stringify({
+                type: 'combat:hitPlayer',
+                targetId: hitOpponent.id,
+                damage: wSpec.damage,
+              })
+            );
+          }
+        } else if (hitCover) {
+          const covRes = applyCoverDamage(hitCover, wSpec, charSpec);
+          hitCover.hp = covRes.hp;
+          hitCover.destroyed = covRes.destroyed;
+          spawnParticles(endPos.x, 1.1, endPos.z, 6, 0x94a3b8, 5, 0.8);
+
+          if (covRes.shatteredNow) {
+            hitCover.respawnTimer = 14.0;
+            coverDestroyedCount += 1;
+            localPlayer.score += 40;
+            localPlayer.ultimateCharge = Math.min(100, localPlayer.ultimateCharge + 14);
+            hitstopTimer = 0.035;
+            cameraShakeTrauma = Math.min(1, cameraShakeTrauma + 0.28);
+            soundFX.playCoverShatter();
+            spawnParticles(hitCover.x, 1.0, hitCover.z, 24, 0xf59e0b, 8.5, 1.35);
+
+            if (covRes.grantsPickup) {
+              localPlayer.hp = Math.min(localPlayer.maxHp, localPlayer.hp + 35);
+              localPlayer.ultimateCharge = Math.min(100, localPlayer.ultimateCharge + 25);
+              killFeedText = 'SUPPLY CRATE SHATTERED · +35 HP & +25% ULTIMATE CHARGE';
+            } else if (covRes.triggersExplosion) {
+              killFeedText = 'ION REACTOR PILLAR DETONATED · 45 SPLASH DMG';
+              for (const op of opponents.values()) {
+                if (op.alive && Math.hypot(op.x - hitCover.x, op.z - hitCover.z) <= 5.5) {
+                  const splash = applyCombatDamage(op, 45);
+                  op.hp = splash.hp;
+                  op.alive = splash.alive;
+                  if (splash.defeatedNow) {
+                    localPlayer.eliminations += 1;
+                    localPlayer.score += 150;
+                    op.respawnTimer = 2.6;
+                  }
+                }
+              }
+            } else {
+              killFeedText = 'BALLISTIC COVER DESTROYED (+40 PTS)';
+            }
+          }
+
+          if (ws && wsConnected) {
+            ws.send(
+              JSON.stringify({
+                type: 'cover:damage',
+                coverId: hitCover.id,
+                weaponId: localPlayer.weaponId,
+                characterId: localPlayer.characterId,
+              })
+            );
+          }
+        }
+      }
+
+      if (ws && wsConnected) {
+        ws.send(
+          JSON.stringify({
+            type: 'combat:fire',
+            origin: { x: muzzlePos.x, y: muzzlePos.y, z: muzzlePos.z },
+            dir: { x: forwardX, y: 0, z: forwardZ },
+            weaponId: localPlayer.weaponId,
+            skinId: localPlayer.skinId,
+          })
+        );
+      }
+
+      if (localPlayer.ammo === 0) {
+        executeReload();
+      }
+    }
+
+    // Wire imperative controlsRef for HUD buttons & touch controls
+    controlsRef.current = {
+      triggerFire: () => executeFire(),
+      triggerUltimate: () => executeUltimate(),
+      triggerDash: () => {
+        justPressed.add('Space');
+      },
+      triggerReload: () => executeReload(),
+      switchWeapon: (w: WeaponId) => {
+        localPlayer.weaponId = w;
+        localPlayer.ammo = WEAPONS[w].magSize;
+        localPlayer.maxAmmo = WEAPONS[w].magSize;
+        localPlayer.reloading = false;
+        propsRef.current.onWeaponChange(w);
+      },
+      setTouchMove: (dx: number, dz: number) => {
+        touchMoveX = dx;
+        touchMoveZ = dz;
+      },
+      addLookYaw: (deltaYaw: number) => {
+        localPlayer.yaw -= deltaYaw;
+      },
+      resetMatch: () => resetMatchState(),
+    };
+
+    // Event Listeners
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!keysPressed.has(e.code)) {
+        justPressed.add(e.code);
+      }
+      keysPressed.add(e.code);
+
+      if (propsRef.current.gameState === 'playing') {
+        if (e.code === 'Digit1') controlsRef.current?.switchWeapon('carbine');
+        if (e.code === 'Digit2') controlsRef.current?.switchWeapon('scattergun');
+        if (e.code === 'Digit3') controlsRef.current?.switchWeapon('railgun');
+        if (e.code === 'KeyR') executeReload();
+        if (e.code === 'KeyQ' || e.code === 'KeyE') executeUltimate();
+        if (e.code === 'KeyF') executeFire();
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      keysPressed.delete(e.code);
+    };
+
+    const onBlur = () => {
+      keysPressed.clear();
+      justPressed.clear();
+      mouseDown = false;
+    };
+
+    let lastPointerX: number | null = null;
+    const onPointerDown = (e: PointerEvent) => {
+      if (propsRef.current.gameState !== 'playing') return;
+      if (e.button === 0) {
+        mouseDown = true;
+        lastPointerX = e.clientX;
+        executeFire();
+      }
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (propsRef.current.gameState !== 'playing') return;
+      if (document.pointerLockElement === renderer.domElement) {
+        localPlayer.yaw -= e.movementX * 0.0032;
+      } else if (lastPointerX !== null && e.buttons === 1) {
+        const dx = e.clientX - lastPointerX;
+        localPlayer.yaw -= dx * 0.005;
+        lastPointerX = e.clientX;
+      } else {
+        // Subtle horizontal cursor gaze steering so aiming works effortlessly without requiring PointerLock
+        const rect = renderer.domElement.getBoundingClientRect();
+        const normX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+        if (Math.abs(normX) > 0.35) {
+          localPlayer.yaw -= (normX - Math.sign(normX) * 0.35) * 0.022;
+        }
+      }
+    };
+
+    const onPointerUp = () => {
+      mouseDown = false;
+      lastPointerX = null;
+    };
+
+    const onResize = () => {
+      const w = mount.clientWidth || window.innerWidth;
+      const h = mount.clientHeight || window.innerHeight;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('resize', onResize);
+    renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+
+    if (!isSoftwareGl) {
+      renderer.compile(scene, camera);
+    }
+
+    // Main Clamped Simulation & Render Loop (with Software-WebGL afterDraw pacing)
+    let frameId = 0;
+    let lastTime = performance.now();
+    let elapsedTotal = 0;
+    let lastTelemetryPush = 0;
+    let prevBotCount = propsRef.current.botCount;
+    let prevMaxHp = propsRef.current.maxHpSetting;
+
+    function afterDraw(cb: () => void) {
+      const gl = renderer.getContext() as WebGL2RenderingContext;
+      if (!gl || !gl.fenceSync) {
+        frameId = window.setTimeout(cb, 80);
+        return;
+      }
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      const poll = () => {
+        const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+        if (state === gl.UNSIGNALED) {
+          frameId = window.setTimeout(poll, 5);
+        } else {
+          if (sync) gl.deleteSync(sync);
+          frameId = window.setTimeout(cb, 80);
+        }
+      };
+      frameId = window.setTimeout(poll, 5);
+    }
+
+    function tick() {
+      const now = performance.now();
+      const rawDt = (now - lastTime) * 0.001;
+      lastTime = now;
+      const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+      elapsedTotal += dt;
+
+      const cfg = propsRef.current;
+
+      // Sync room code if changed
+      if (ws && wsConnected && cfg.roomCode && cfg.roomCode !== activeRoomJoined) {
+        joinRoomOverWs(cfg.roomCode);
+      }
+
+      // Sync bot count or max HP if changed in customizer
+      if (cfg.botCount !== prevBotCount) {
+        prevBotCount = cfg.botCount;
+        spawnPracticeBots(cfg.botCount);
+      }
+      if (cfg.maxHpSetting !== prevMaxHp) {
+        prevMaxHp = cfg.maxHpSetting;
+        localPlayer.maxHp = cfg.maxHpSetting;
+        localPlayer.hp = Math.min(localPlayer.hp, cfg.maxHpSetting);
+      }
+
+      // Update AR transparent background vs Solid Arena Skybox
+      if (cfg.arPassthrough) {
+        scene.background = null;
+        scene.fog = null;
+        renderer.setClearColor(0x000000, 0);
+        floorMat.opacity = 0.55;
+      } else {
+        if (!scene.background) {
+          scene.background = new THREE.Color(0x090d16);
+          scene.fog = new THREE.FogExp2(0x090d16, 0.018);
+        }
+        renderer.setClearColor(0x090d16, 1);
+        floorMat.opacity = 0.96;
+      }
+
+      // Sync local player loadout meshes
+      localPlayer.characterId = cfg.characterId;
+      localPlayer.weaponId = cfg.weaponId;
+      localPlayer.skinId = cfg.skinId;
+      localPlayer.maxAmmo = WEAPONS[cfg.weaponId].magSize;
+      if (localPlayer.ammo > localPlayer.maxAmmo) {
+        localPlayer.ammo = localPlayer.maxAmmo;
+      }
+
+      const desiredKey = `${cfg.characterId}:${cfg.weaponId}:${cfg.skinId}`;
+      if (currentFpWeaponKey !== desiredKey) {
+        currentFpWeaponKey = desiredKey;
+        fpWeaponHolder.clear();
+        const fpMesh = createWeaponMesh(cfg.weaponId, cfg.skinId);
+        fpWeaponHolder.add(fpMesh);
+      }
+
+      if (cfg.gameState === 'title') {
+        // Title Screen Stage: Interactive Centerpiece Turntable + Live Arena Tour
+        showcaseAnchor.visible = true;
+        fpWeaponHolder.visible = false;
+        if (currentShowcaseKey !== desiredKey) {
+          currentShowcaseKey = desiredKey;
+          showcaseAnchor.clear();
+          const heroMesh = createOperativeMesh(cfg.characterId, cfg.weaponId, cfg.skinId, false);
+          showcaseAnchor.add(heroMesh);
+        }
+        showcaseAnchor.rotation.y = elapsedTotal * 0.55 - 0.35;
+        camera.position.set(0.35 + Math.sin(elapsedTotal * 0.35) * 0.25, 1.55, 18.0);
+        camera.lookAt(0.55, 1.15, 14.5);
+      } else {
+        showcaseAnchor.visible = false;
+        fpWeaponHolder.visible = true;
+      }
+
+      if (cfg.gameState === 'playing') {
+        if (hitstopTimer > 0) {
+          hitstopTimer = Math.max(0, hitstopTimer - dt);
+        }
+        const simDt = hitstopTimer > 0 ? 0 : dt;
+
+        // Cooldowns & Timers
+        if (fireCooldown > 0) fireCooldown = Math.max(0, fireCooldown - simDt);
+        if (localPlayer.ultimateActiveTimer > 0) {
+          localPlayer.ultimateActiveTimer = Math.max(0, localPlayer.ultimateActiveTimer - simDt);
+        } else {
+          // Passive ultimate charge buildup
+          localPlayer.ultimateCharge = Math.min(100, localPlayer.ultimateCharge + simDt * 2.2);
+        }
+
+        if (localPlayer.reloading) {
+          localPlayer.reloadTimer -= simDt;
+          if (localPlayer.reloadTimer <= 0) {
+            localPlayer.reloading = false;
+            localPlayer.ammo = WEAPONS[localPlayer.weaponId].magSize;
+            killFeedText = `${WEAPONS[localPlayer.weaponId].name.toUpperCase()} READY`;
+          }
+        }
+
+        // Continuous fire when holding mouse button or Space/F
+        if (mouseDown && fireCooldown <= 0) {
+          executeFire();
+        }
+
+        // Keyboard yaw turning (ArrowLeft / ArrowRight / Q/E look)
+        if (keysPressed.has('ArrowLeft')) localPlayer.yaw += 2.2 * simDt;
+        if (keysPressed.has('ArrowRight')) localPlayer.yaw -= 2.2 * simDt;
+
+        // Movement Input Vector
+        let moveForward = 0;
+        let moveRight = 0;
+        if (keysPressed.has('KeyW') || keysPressed.has('ArrowUp')) moveForward += 1;
+        if (keysPressed.has('KeyS') || keysPressed.has('ArrowDown')) moveForward -= 1;
+        if (keysPressed.has('KeyD')) moveRight += 1;
+        if (keysPressed.has('KeyA')) moveRight -= 1;
+
+        moveForward += touchMoveZ;
+        moveRight += touchMoveX;
+
+        const inputLen = Math.hypot(moveForward, moveRight);
+        if (inputLen > 1) {
+          moveForward /= inputLen;
+          moveRight /= inputLen;
+        }
+
+        const isMoving = inputLen > 0.05;
+        const wantsSprint = isMoving && (keysPressed.has('ShiftLeft') || keysPressed.has('ShiftRight'));
+        const wantsDash = justPressed.has('Space');
+
+        const preset = STAMINA_PRESETS[cfg.staminaPreset];
+        const stamStep = stepStamina(localPlayer, preset, wantsSprint, wantsDash, simDt);
+        localPlayer.stamina = stamStep.stamina;
+        localPlayer.exhausted = stamStep.exhausted;
+        if (stamStep.dashed) {
+          localPlayer.dashTimer = 0.18;
+          soundFX.playDash();
+        }
+        if (localPlayer.dashTimer > 0) {
+          localPlayer.dashTimer = Math.max(0, localPlayer.dashTimer - simDt);
+        }
+
+        const charSpec = CHARACTERS[localPlayer.characterId];
+        const dashBoost = localPlayer.dashTimer > 0 ? 2.15 : stamStep.speedMultiplier;
+        const moveSpeed = charSpec.baseSpeed * dashBoost;
+
+        const forwardX = -Math.sin(localPlayer.yaw);
+        const forwardZ = -Math.cos(localPlayer.yaw);
+        const rightX = Math.cos(localPlayer.yaw);
+        const rightZ = -Math.sin(localPlayer.yaw);
+
+        const worldMoveX = forwardX * moveForward + rightX * moveRight;
+        const worldMoveZ = forwardZ * moveForward + rightZ * moveRight;
+
+        localPlayer.x += worldMoveX * moveSpeed * simDt;
+        localPlayer.z += worldMoveZ * moveSpeed * simDt;
+
+        // Clamp to Arena Perimeter & Resolve Cover Collisions
+        localPlayer.x = THREE.MathUtils.clamp(localPlayer.x, -ARENA_HALF_SIZE + 1.2, ARENA_HALF_SIZE - 1.2);
+        localPlayer.z = THREE.MathUtils.clamp(localPlayer.z, -ARENA_HALF_SIZE + 1.2, ARENA_HALF_SIZE - 1.2);
+
+        for (const cov of coversState) {
+          if (cov.destroyed) continue;
+          const col = resolveCircleAABB(
+            localPlayer.x,
+            localPlayer.z,
+            0.65,
+            cov.x,
+            cov.z,
+            cov.width,
+            cov.depth
+          );
+          localPlayer.x = col.x;
+          localPlayer.z = col.z;
+        }
+
+        // Smooth First-Person Camera + Viewmodel Bob & Recoil Damping
+        recoilOffset = THREE.MathUtils.damp(recoilOffset, 0, 14, dt);
+        cameraShakeTrauma = Math.max(0, cameraShakeTrauma - dt * 1.8);
+        const shakeAmt = cameraShakeTrauma * cameraShakeTrauma * 0.12;
+        const shakeX = (Math.random() - 0.5) * shakeAmt;
+        const shakeY = (Math.random() - 0.5) * shakeAmt;
+
+        const bobPhase = elapsedTotal * (wantsSprint ? 13 : 8.5);
+        const bobY = isMoving ? Math.sin(bobPhase) * 0.045 : Math.sin(elapsedTotal * 2) * 0.01;
+        const bobX = isMoving ? Math.cos(bobPhase * 0.5) * 0.03 : 0;
+
+        camera.position.set(localPlayer.x + shakeX, 1.62 + bobY + shakeY, localPlayer.z);
+        camera.rotation.set(recoilOffset * 0.35, localPlayer.yaw, 0, 'YXZ');
+
+        fpWeaponHolder.position.set(
+          0.32 + bobX,
+          -0.28 + bobY * 0.6 - (localPlayer.reloading ? 0.18 : 0),
+          -0.52 + recoilOffset
+        );
+        fpWeaponHolder.rotation.set(localPlayer.reloading ? -0.45 : recoilOffset * 0.8, 0.04, 0);
+
+        // Step Destructible Cover Animations & Respawns
+        for (const cov of coversState) {
+          const mesh = coverMeshes.get(cov.id);
+          if (!mesh) continue;
+          if (cov.destroyed) {
+            mesh.visible = false;
+            if (cfg.playMode === 'practice') {
+              cov.respawnTimer -= simDt;
+              if (cov.respawnTimer <= 0) {
+                cov.destroyed = false;
+                cov.hp = cov.maxHp;
+                mesh.visible = true;
+              }
+            }
+          } else {
+            mesh.visible = true;
+            const hpRatio = cov.hp / cov.maxHp;
+            const topCap = mesh.getObjectByName('topCap');
+            if (topCap) {
+              topCap.rotation.z = hpRatio < 0.5 ? 0.14 : hpRatio < 0.8 ? 0.05 : 0;
+            }
+          }
+        }
+
+        // Step AI Bots (in Practice Mode, or as warm-up bots when multiplayer room has < 2 humans)
+        let concurrentBotAttackers = 0;
+        for (const op of opponents.values()) {
+          if (cfg.playMode === 'multiplayer' && op.isBot && opponents.size > cfg.botCount) {
+            op.alive = false;
+            syncOpponentMesh(op);
+            continue;
+          }
+
+          if (!op.alive) {
+            if (op.isBot) {
+              op.respawnTimer -= simDt;
+              if (op.respawnTimer <= 0) {
+                const angle = Math.random() * Math.PI * 2;
+                op.x = Math.cos(angle) * 16;
+                op.z = Math.sin(angle) * 16;
+                op.hp = cfg.maxHpSetting;
+                op.maxHp = cfg.maxHpSetting;
+                op.alive = true;
+              }
+            }
+            syncOpponentMesh(op);
+            continue;
+          }
+
+          if (op.isBot && simDt > 0) {
+            const dec = computeBotDecision(op, localPlayer, elapsedTotal);
+            op.yaw = dec.aimYaw;
+            const botChar = CHARACTERS[op.characterId];
+            const botSpd = botChar.baseSpeed * (dec.wantsSprint ? 1.15 : 0.78);
+            op.x = THREE.MathUtils.clamp(
+              op.x + dec.moveDirX * botSpd * simDt,
+              -ARENA_HALF_SIZE + 1.5,
+              ARENA_HALF_SIZE - 1.5
+            );
+            op.z = THREE.MathUtils.clamp(
+              op.z + dec.moveDirZ * botSpd * simDt,
+              -ARENA_HALF_SIZE + 1.5,
+              ARENA_HALF_SIZE - 1.5
+            );
+
+            for (const cov of coversState) {
+              if (cov.destroyed) continue;
+              const col = resolveCircleAABB(op.x, op.z, 0.65, cov.x, cov.z, cov.width, cov.depth);
+              op.x = col.x;
+              op.z = col.z;
+            }
+
+            // Crowd attack token pool (max 2 bots attacking simultaneously with visible telegraph)
+            if (dec.wantsShoot && concurrentBotAttackers < 2) {
+              concurrentBotAttackers++;
+              if (op.telegraphTimer <= 0) {
+                op.telegraphTimer = 1.35 + Math.random() * 0.8;
+              } else {
+                op.telegraphTimer -= simDt;
+                if (op.telegraphTimer <= 0.04) {
+                  op.telegraphTimer = 1.6 + Math.random() * 0.7;
+                  // Bot fires shot with fair accuracy
+                  const startVec = new THREE.Vector3(op.x, 1.3, op.z);
+                  const hitRoll = Math.random();
+                  const hitsPlayer = hitRoll < 0.34 && localPlayer.dashTimer <= 0;
+                  const endVec = new THREE.Vector3(
+                    localPlayer.x + (hitsPlayer ? 0 : (Math.random() - 0.5) * 2.5),
+                    1.2,
+                    localPlayer.z + (hitsPlayer ? 0 : (Math.random() - 0.5) * 2.5)
+                  );
+                  spawnTracer(startVec, endVec, 0xef4444);
+                  if (hitsPlayer) {
+                    const botDmg = op.archetype === 'kiter' ? 16 : 10;
+                    const res = applyCombatDamage(localPlayer, botDmg);
+                    localPlayer.hp = res.hp;
+                    localPlayer.shield = res.shield;
+                    localPlayer.alive = res.alive;
+                    cameraShakeTrauma = Math.min(1, cameraShakeTrauma + 0.25);
+
+                    if (res.defeatedNow) {
+                      localPlayer.deaths += 1;
+                      bestScore = Math.max(bestScore, localPlayer.score);
+                      const clearTimeSec = Math.round((performance.now() - matchStartTime) * 0.001);
+                      cfg.onGameOver({
+                        victory: false,
+                        score: localPlayer.score,
+                        bestScore,
+                        eliminations: localPlayer.eliminations,
+                        coverDestroyed: coverDestroyedCount,
+                        clearTimeSec,
+                        mode: cfg.playMode,
+                      });
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          syncOpponentMesh(op);
+          // Animate walk cycle on legs
+          const meshEntry = opponentMeshes.get(op.id);
+          if (meshEntry) {
+            const lLeg = meshEntry.group.getObjectByName('leftLeg');
+            const rLeg = meshEntry.group.getObjectByName('rightLeg');
+            const swing = Math.sin(elapsedTotal * 8 + op.x) * 0.38;
+            if (lLeg) lLeg.rotation.x = swing;
+            if (rLeg) rLeg.rotation.x = -swing;
+          }
+        }
+
+        // Check Victory Condition (10 Eliminations in Practice or Arena Round)
+        if (localPlayer.eliminations >= 10) {
+          bestScore = Math.max(bestScore, localPlayer.score);
+          const clearTimeSec = Math.round((performance.now() - matchStartTime) * 0.001);
+          localPlayer.eliminations = 0; // reset before modal
+          cfg.onGameOver({
+            victory: true,
+            score: localPlayer.score,
+            bestScore,
+            eliminations: 10,
+            coverDestroyed: coverDestroyedCount,
+            clearTimeSec,
+            mode: cfg.playMode,
+          });
+        }
+
+        // Broadcast local player state to WebSocket room at 15Hz
+        if (ws && wsConnected && now - lastNetSyncTime > 66) {
+          lastNetSyncTime = now;
+          ws.send(
+            JSON.stringify({
+              type: 'player:update',
+              x: Number(localPlayer.x.toFixed(2)),
+              y: Number(localPlayer.y.toFixed(2)),
+              z: Number(localPlayer.z.toFixed(2)),
+              yaw: Number(localPlayer.yaw.toFixed(3)),
+              hp: Math.round(localPlayer.hp),
+              maxHp: localPlayer.maxHp,
+              shield: Math.round(localPlayer.shield),
+              stamina: Math.round(localPlayer.stamina),
+              ultimateCharge: Math.round(localPlayer.ultimateCharge),
+              ultimateActiveTimer: Number(localPlayer.ultimateActiveTimer.toFixed(1)),
+              score: localPlayer.score,
+              eliminations: localPlayer.eliminations,
+              characterId: localPlayer.characterId,
+              weaponId: localPlayer.weaponId,
+              skinId: localPlayer.skinId,
+            })
+          );
+        }
+      }
+
+      justPressed.clear();
+
+      // Step Pooled Particles & Tracers
+      for (let i = 0; i < MAX_PARTICLES; i++) {
+        const p = particlePool[i];
+        if (!p.active) {
+          _dummyObj.position.set(0, -100, 0);
+          _dummyObj.scale.setScalar(0.001);
+          _dummyObj.updateMatrix();
+          particleInstanced.setMatrixAt(i, _dummyObj.matrix);
+          continue;
+        }
+        p.life -= dt;
+        if (p.life <= 0) {
+          p.active = false;
+          _dummyObj.position.set(0, -100, 0);
+          _dummyObj.scale.setScalar(0.001);
+          _dummyObj.updateMatrix();
+          particleInstanced.setMatrixAt(i, _dummyObj.matrix);
+          continue;
+        }
+        p.vy -= 14 * dt;
+        p.x += p.vx * dt;
+        p.y = Math.max(0.05, p.y + p.vy * dt);
+        p.z += p.vz * dt;
+
+        const lifeRatio = p.life / p.maxLife;
+        _dummyObj.position.set(p.x, p.y, p.z);
+        _dummyObj.scale.setScalar(p.scale * lifeRatio);
+        _dummyObj.rotation.set(p.life * 4, p.life * 6, 0);
+        _dummyObj.updateMatrix();
+        particleInstanced.setMatrixAt(i, _dummyObj.matrix);
+        _color.setHex(p.colorHex);
+        particleInstanced.setColorAt(i, _color);
+      }
+      particleInstanced.instanceMatrix.needsUpdate = true;
+      if (particleInstanced.instanceColor) particleInstanced.instanceColor.needsUpdate = true;
+
+      for (const tr of tracerPool) {
+        if (tr.life > 0) {
+          tr.life -= dt;
+          if (tr.life <= 0) {
+            tr.mesh.visible = false;
+          } else {
+            (tr.mesh.material as THREE.MeshBasicMaterial).opacity = tr.life / 0.09;
+          }
+        }
+      }
+
+      if (shockwaveTimer > 0) {
+        shockwaveTimer -= dt;
+        if (shockwaveTimer <= 0) {
+          shockwaveMesh.visible = false;
+        } else {
+          const progress = 1 - shockwaveTimer / 0.65;
+          const s = 1 + progress * 14;
+          shockwaveMesh.scale.set(s, s, 1);
+          (shockwaveMesh.material as THREE.MeshBasicMaterial).opacity = 1 - progress;
+        }
+      }
+
+      // Throttle HUD Telemetry to <= 10Hz so React state never stalls WebGL
+      if (now - lastTelemetryPush > 100) {
+        lastTelemetryPush = now;
+        let intactCovers = 0;
+        for (const c of coversState) {
+          if (!c.destroyed) intactCovers++;
+        }
+        let humanPeers = 0;
+        let liveOpponents = 0;
+        for (const op of opponents.values()) {
+          if (!op.isBot) humanPeers++;
+          if (op.alive) liveOpponents++;
+        }
+        cfg.onTelemetry({
+          hp: Math.round(localPlayer.hp),
+          maxHp: localPlayer.maxHp,
+          shield: Math.round(localPlayer.shield),
+          stamina: Math.round(localPlayer.stamina),
+          maxStamina: localPlayer.maxStamina,
+          exhausted: localPlayer.exhausted,
+          ammo: localPlayer.ammo,
+          maxAmmo: localPlayer.maxAmmo,
+          reloading: localPlayer.reloading,
+          ultimateCharge: Math.round(localPlayer.ultimateCharge),
+          ultimateActive: localPlayer.ultimateActiveTimer > 0,
+          score: localPlayer.score,
+          eliminations: localPlayer.eliminations,
+          deaths: localPlayer.deaths,
+          coverDestroyedCount,
+          intactCoverCount: intactCovers,
+          totalCoverCount: coversState.length,
+          activeOpponents: liveOpponents,
+          connectedPeers: humanPeers,
+          wsConnected,
+          arStreamStatus: arStatusRef.current,
+          killFeedText,
+        });
+      }
+
+      renderer.render(scene, camera);
+
+      if (isSoftwareGl) {
+        afterDraw(tick);
+      } else {
+        frameId = requestAnimationFrame(tick);
+      }
+    }
+
+    frameId = requestAnimationFrame(tick);
+
+    return () => {
+      cancelAnimationFrame(frameId);
+      clearTimeout(frameId);
+      if (ws) ws.close();
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('resize', onResize);
+      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      renderer.dispose();
+      if (renderer.domElement.parentNode === mount) {
+        mount.removeChild(renderer.domElement);
+      }
+    };
+  }, []);
+
+  return (
+    <div className="fixed inset-0 w-full h-full overflow-hidden bg-slate-950">
+      {/* Rear Camera Mixed Reality Passthrough Layer */}
+      {arPassthrough && (
+        <div className="absolute inset-0 pointer-events-none overflow-hidden">
+          <video
+            ref={videoRef}
+            playsInline
+            muted
+            autoPlay
+            className="w-full h-full object-cover opacity-85"
+          />
+          {/* Synthetic Optical Mixed-Reality Passthrough Backdrop (visible when no physical rear camera is attached) */}
+          <div
+            className="absolute inset-0"
+            style={{
+              background:
+                'radial-gradient(circle at 50% 38%, rgba(14, 165, 233, 0.16) 0%, rgba(15, 23, 42, 0.72) 55%, rgba(2, 6, 23, 0.92) 100%)',
+            }}
+          />
+          {/* Spatial AR Corner Fiducial Framing */}
+          <svg
+            className="absolute inset-0 w-full h-full opacity-35"
+            viewBox="0 0 1440 900"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
+            <path
+              d="M60 110 V60 H110 M1380 110 V60 H1330 M60 790 V840 H110 M1380 790 V840 H1330"
+              stroke="#38bdf8"
+              strokeWidth="2"
+              fill="none"
+            />
+            <line x1="720" y1="40" x2="720" y2="65" stroke="#f59e0b" strokeWidth="1.5" />
+            <line x1="720" y1="835" x2="720" y2="860" stroke="#f59e0b" strokeWidth="1.5" />
+          </svg>
+        </div>
+      )}
+
+      {/* Isolated Three.js WebGL Mount Container */}
+      <div ref={canvasMountRef} className="absolute inset-0 w-full h-full" />
+    </div>
+  );
+};

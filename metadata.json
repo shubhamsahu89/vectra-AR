@@ -1,0 +1,6 @@
+{
+  "name": "VECTRA AR: Tactical Mixed-Reality Arena",
+  "description": "Cross-platform local multiplayer mixed-reality gunfight arena using rear camera passthrough, customizable characters with ultimate abilities, weapon skins, destructible cover, adjustable health and stamina mechanics, and offline AI bot practice.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
