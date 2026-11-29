@@ -5,19 +5,11 @@ echo "====================================================="
 echo "  VECTRA AR — Android Mobile APK Builder (Capacitor) "
 echo "====================================================="
 
-echo "[1/4] Installing dependencies and building production web bundle..."
-npm install
+echo "[1/3] Installing dependencies and building production web bundle..."
+npm install --legacy-peer-deps
 npm run build
 
-echo "[2/4] Ensuring Capacitor Android packages are installed..."
-npm install @capacitor/core @capacitor/cli @capacitor/android
-
-if [ ! -d "android/gradle" ]; then
-  echo "[3/4] Initializing Capacitor Android platform..."
-  npx cap add android || true
-fi
-
-echo "[3/4] Syncing web bundle & Rear Camera AndroidManifest..."
+echo "[2/3] Syncing web bundle to Android platform..."
 npx cap sync android
 
 echo "[4/4] Compiling Android APK via Gradle..."
