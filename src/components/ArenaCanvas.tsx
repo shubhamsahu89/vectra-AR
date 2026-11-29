@@ -29,6 +29,7 @@ import {
   createCoverMesh,
 } from '../game/models';
 import { soundFX } from '../game/sound';
+import { resolveLanTarget } from '../game/network';
 
 export type GameState = 'title' | 'playing' | 'paused' | 'gameover';
 export type PlayMode = 'practice' | 'multiplayer';
@@ -54,6 +55,8 @@ export interface HudTelemetry {
   activeOpponents: number;
   connectedPeers: number;
   wsConnected: boolean;
+  lanStatus: 'connected' | 'connecting' | 'offline' | 'needs-host';
+  lanError: string;
   arStreamStatus: 'live-camera' | 'synthetic-ar' | 'arena-skybox';
   killFeedText: string;
 }
@@ -70,12 +73,16 @@ export interface RunSummary {
 
 export interface ArenaControlsRef {
   triggerFire: () => void;
+  setFireHeld: (held: boolean) => void;
   triggerUltimate: () => void;
   triggerDash: () => void;
   triggerReload: () => void;
   switchWeapon: (w: WeaponId) => void;
   setTouchMove: (dx: number, dz: number) => void;
+  setTouchLook: (dx: number, dy: number) => void;
+  setTouchElevate: (dir: number) => void;
   addLookYaw: (deltaYaw: number) => void;
+  reconnectLan: () => void;
   resetMatch: () => void;
 }
 
@@ -83,6 +90,7 @@ interface ArenaCanvasProps {
   gameState: GameState;
   playMode: PlayMode;
   roomCode: string;
+  lanServerUrl: string;
   playerName: string;
   characterId: CharacterId;
   weaponId: WeaponId;
@@ -107,6 +115,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
   gameState,
   playMode,
   roomCode,
+  lanServerUrl,
   playerName,
   characterId,
   weaponId,
@@ -127,6 +136,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
     gameState,
     playMode,
     roomCode,
+    lanServerUrl,
     playerName,
     characterId,
     weaponId,
@@ -145,6 +155,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       gameState,
       playMode,
       roomCode,
+      lanServerUrl,
       playerName,
       characterId,
       weaponId,
@@ -161,6 +172,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
     gameState,
     playMode,
     roomCode,
+    lanServerUrl,
     playerName,
     characterId,
     weaponId,
@@ -546,7 +558,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       if (telegraphBeam) telegraphBeam.visible = op.telegraphTimer > 0.05;
     }
 
-    function spawnPracticeBots(count: number) {
+    function clearPracticeBots() {
       for (const [id, entry] of opponentMeshes.entries()) {
         if (id.startsWith('bot-')) {
           scene.remove(entry.group);
@@ -554,6 +566,26 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           opponents.delete(id);
         }
       }
+    }
+
+    function clearRemotePeers() {
+      for (const [id, entry] of opponentMeshes.entries()) {
+        if (!id.startsWith('bot-')) {
+          scene.remove(entry.group);
+          opponentMeshes.delete(id);
+          opponents.delete(id);
+        }
+      }
+      for (const [id, op] of opponents.entries()) {
+        if (!op.isBot) {
+          opponents.delete(id);
+        }
+      }
+    }
+
+    function spawnPracticeBots(count: number) {
+      clearPracticeBots();
+      if (propsRef.current.playMode === 'multiplayer') return;
 
       const archetypes: BotArchetype[] = ['rusher', 'kiter', 'orbiter'];
       const chars: CharacterId[] = ['vanguard', 'phantom', 'bastion'];
@@ -607,29 +639,99 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       }
     }
 
-    spawnPracticeBots(propsRef.current.botCount);
+    if (propsRef.current.playMode === 'practice') {
+      spawnPracticeBots(propsRef.current.botCount);
+    }
 
-    // WebSocket Client for Real-Time Local Network Multiplayer
+    // WebSocket Client for Real-Time Local Network Multiplayer (Auto-Reconnect + Custom LAN Host Support)
     let ws: WebSocket | null = null;
     let wsConnected = false;
+    let lanStatus: 'connected' | 'connecting' | 'offline' | 'needs-host' = 'offline';
+    let lanError = '';
     let activeRoomJoined = '';
+    let activeWsUrl = '';
     let lastNetSyncTime = 0;
+    let lastPingTime = 0;
+    let reconnectTimer: number | null = null;
+    let reconnectAttempt = 0;
+    let disposed = false;
 
-    function connectWebSocket() {
+    function clearReconnectTimer() {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    }
+
+    function scheduleReconnect() {
+      if (disposed) return;
+      clearReconnectTimer();
+      const delay = Math.min(5000, 1400 + reconnectAttempt * 1100);
+      reconnectAttempt += 1;
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        if (!disposed) connectWebSocket();
+      }, delay);
+    }
+
+    function connectWebSocket(forceReset = false) {
+      if (disposed) return;
+      clearReconnectTimer();
+
+      const target = resolveLanTarget(propsRef.current.lanServerUrl);
+      if (target.needsExplicitHost || !target.wsUrl) {
+        if (ws) {
+          try { ws.close(); } catch {}
+          ws = null;
+        }
+        wsConnected = false;
+        activeWsUrl = '';
+        activeRoomJoined = '';
+        lanStatus = 'needs-host';
+        lanError = 'Set LAN Host IP (e.g. 192.168.1.10:3000) in Settings';
+        clearRemotePeers();
+        return;
+      }
+
+      if (!forceReset && ws && activeWsUrl === target.wsUrl && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+
+      if (ws) {
+        const oldWs = ws;
+        ws = null;
+        oldWs.onopen = null;
+        oldWs.onmessage = null;
+        oldWs.onerror = null;
+        oldWs.onclose = null;
+        try { oldWs.close(); } catch {}
+      }
+
+      wsConnected = false;
+      activeRoomJoined = '';
+      activeWsUrl = target.wsUrl;
+      lanStatus = 'connecting';
+      lanError = '';
+
       try {
-        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const url = `${proto}//${window.location.host}/ws`;
-        ws = new WebSocket(url);
+        const socket = new WebSocket(target.wsUrl);
+        ws = socket;
 
-        ws.onopen = () => {
+        socket.onopen = () => {
+          if (ws !== socket || disposed) return;
           wsConnected = true;
+          reconnectAttempt = 0;
+          lanStatus = 'connected';
+          lanError = '';
           joinRoomOverWs(propsRef.current.roomCode);
         };
 
-        ws.onmessage = (ev) => {
+        socket.onmessage = (ev) => {
+          if (ws !== socket || disposed) return;
           try {
             const msg = JSON.parse(String(ev.data));
             if (msg.type === 'room:init') {
+              clearRemotePeers();
               if (Array.isArray(msg.covers)) {
                 coversState = msg.covers;
                 rebuildCoverMeshes();
@@ -637,7 +739,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
               if (Array.isArray(msg.players)) {
                 for (const p of msg.players) {
                   if (p.id === localId) continue;
-                  opponents.set(p.id, {
+                  const peer: CombatantState = {
                     ...p,
                     isBot: false,
                     vx: 0,
@@ -651,7 +753,9 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
                     telegraphTimer: 0,
                     dashTimer: 0,
                     hitFlashTimer: 0,
-                  });
+                  };
+                  opponents.set(p.id, peer);
+                  syncOpponentMesh(peer);
                 }
               }
             } else if (msg.type === 'player:joined' || msg.type === 'player:moved' || msg.type === 'player:respawned') {
@@ -674,6 +778,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
                     hitFlashTimer: 0,
                   }),
                   ...p,
+                  isBot: false,
                 };
                 opponents.set(p.id, updated);
                 syncOpponentMesh(updated);
@@ -682,6 +787,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
                 localPlayer.maxHp = p.maxHp;
                 localPlayer.alive = true;
                 localPlayer.x = p.x;
+                localPlayer.y = 0;
                 localPlayer.z = p.z;
               }
             } else if (msg.type === 'player:left') {
@@ -697,13 +803,22 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
                 _vec3A.set(msg.origin.x, msg.origin.y, msg.origin.z);
                 _vec3B.set(
                   msg.origin.x + msg.dir.x * 24,
-                  msg.origin.y + msg.dir.y * 24,
+                  msg.origin.y + (msg.dir.y || 0) * 24,
                   msg.origin.z + msg.dir.z * 24
                 );
                 const skin = SKINS[(msg.skinId as SkinId) || 'obsidian_gold'] || SKINS.obsidian_gold;
                 spawnTracer(_vec3A, _vec3B, skin.emissiveHex);
                 soundFX.playShot((msg.weaponId as WeaponId) || 'carbine');
               }
+            } else if (msg.type === 'combat:ultimateTriggered') {
+              const cid = (msg.characterId as CharacterId) || 'vanguard';
+              const cSpec = CHARACTERS[cid] || CHARACTERS.vanguard;
+              shockwaveMesh.position.set(Number(msg.x) || 0, 0.12, Number(msg.z) || 0);
+              shockwaveMesh.scale.set(1, 1, 1);
+              (shockwaveMesh.material as THREE.MeshBasicMaterial).color.setHex(cSpec.primaryColor);
+              shockwaveMesh.visible = true;
+              shockwaveTimer = 0.65;
+              soundFX.playUltimate(cid);
             } else if (msg.type === 'player:damaged') {
               if (msg.targetId === localId) {
                 localPlayer.hp = msg.hp;
@@ -718,6 +833,10 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
                   op.alive = msg.alive;
                   syncOpponentMesh(op);
                 }
+              }
+              if (msg.attackerId === localId) {
+                if (typeof msg.attackerScore === 'number') localPlayer.score = msg.attackerScore;
+                if (typeof msg.attackerElims === 'number') localPlayer.eliminations = msg.attackerElims;
               }
             } else if (msg.type === 'cover:updated') {
               const cov = coversState.find((c) => c.id === msg.coverId);
@@ -735,21 +854,36 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           }
         };
 
-        ws.onclose = () => {
+        socket.onerror = () => {
+          if (ws !== socket || disposed) return;
+          lanError = `Unable to connect to ${target.displayHost}`;
+        };
+
+        socket.onclose = () => {
+          if (ws !== socket) return;
           wsConnected = false;
+          activeRoomJoined = '';
+          lanStatus = 'offline';
+          if (!lanError) {
+            lanError = `Disconnected from ${target.displayHost} — retrying...`;
+          }
+          scheduleReconnect();
         };
       } catch {
         wsConnected = false;
+        lanStatus = 'offline';
+        lanError = `Invalid LAN server URL: ${target.displayHost}`;
       }
     }
 
     function joinRoomOverWs(room: string) {
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      activeRoomJoined = room;
+      const normalized = (room || 'LAN-ALPHA').trim().toUpperCase();
+      activeRoomJoined = normalized;
       ws.send(
         JSON.stringify({
           type: 'room:join',
-          roomId: room,
+          roomId: normalized,
           playerId: localId,
           name: propsRef.current.playerName || 'OPERATIVE',
           characterId: propsRef.current.characterId,
@@ -765,8 +899,14 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
     const keysPressed = new Set<string>();
     const justPressed = new Set<string>();
     let mouseDown = false;
+    let touchFireHeld = false;
     let touchMoveX = 0;
     let touchMoveZ = 0;
+    let touchLookX = 0;
+    let touchLookY = 0;
+    let touchElevate = 0;
+    let playerPitch = 0;
+    let playerVelY = 0;
     let fireCooldown = 0;
     let recoilOffset = 0;
     let cameraShakeTrauma = 0;
@@ -802,13 +942,30 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       localPlayer.y = 0;
       localPlayer.z = 17;
       localPlayer.yaw = 0;
+      playerPitch = 0;
+      playerVelY = 0;
+      touchMoveX = 0;
+      touchMoveZ = 0;
+      touchLookX = 0;
+      touchLookY = 0;
+      touchElevate = 0;
+      touchFireHeld = false;
       coverDestroyedCount = 0;
       matchStartTime = performance.now();
       killFeedText = 'SECTOR CALIBRATED · ALL TARGETS LIVE';
 
       coversState = createInitialArenaCover();
       rebuildCoverMeshes();
-      spawnPracticeBots(cfg.botCount);
+      if (cfg.playMode === 'practice') {
+        spawnPracticeBots(cfg.botCount);
+      } else {
+        clearPracticeBots();
+        if (ws && wsConnected) {
+          joinRoomOverWs(cfg.roomCode);
+        } else {
+          connectWebSocket(true);
+        }
+      }
     }
 
     function executeReload() {
@@ -926,35 +1083,46 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
 
       soundFX.playShot(localPlayer.weaponId);
 
-      // Raycast along horizontal plane in front of player (with generous magnetic aim-assist cone for smooth feel!)
-      const forwardX = -Math.sin(localPlayer.yaw);
-      const forwardZ = -Math.cos(localPlayer.yaw);
+      // 3D Raycast following yaw + pitch and vertical elevation (with generous magnetic aim-assist cone!)
+      const cosPitchBase = Math.cos(playerPitch);
+      const forwardX = -Math.sin(localPlayer.yaw) * cosPitchBase;
+      const forwardY = Math.sin(playerPitch);
+      const forwardZ = -Math.cos(localPlayer.yaw) * cosPitchBase;
+      const muzzleY = Math.max(0.4, 1.32 + localPlayer.y);
       const muzzlePos = new THREE.Vector3(
         localPlayer.x + forwardX * 0.7,
-        1.32,
+        muzzleY,
         localPlayer.z + forwardZ * 0.7
       );
 
       for (let p = 0; p < wSpec.pellets; p++) {
         const spreadAngle = (Math.random() - 0.5) * wSpec.spreadRad;
+        const spreadPitch = (Math.random() - 0.5) * wSpec.spreadRad * 0.6;
         const shotYaw = localPlayer.yaw + spreadAngle;
-        const dirX = -Math.sin(shotYaw);
-        const dirZ = -Math.cos(shotYaw);
+        const shotPitch = playerPitch + spreadPitch;
+        const cosP = Math.cos(shotPitch);
+        const dirX = -Math.sin(shotYaw) * cosP;
+        const dirY = Math.sin(shotPitch);
+        const dirZ = -Math.cos(shotYaw) * cosP;
 
         let closestDist = wSpec.range;
         let hitCover: DestructibleCover | null = null;
         let hitOpponent: CombatantState | null = null;
 
-        // Check Destructible Cover intersections along ray
+        // Check Destructible Cover intersections along 3D ray (allows shooting over cover when boosted up!)
         for (const cov of coversState) {
           if (cov.destroyed) continue;
           const toCovX = cov.x - localPlayer.x;
+          const toCovY = cov.height * 0.5 - muzzleY;
           const toCovZ = cov.z - localPlayer.z;
-          const proj = toCovX * dirX + toCovZ * dirZ;
+          const proj = toCovX * dirX + toCovY * dirY + toCovZ * dirZ;
           if (proj > 0.5 && proj < closestDist) {
-            const perpDist = Math.abs(toCovX * dirZ - toCovZ * dirX);
+            const hitX = localPlayer.x + dirX * proj;
+            const hitY = muzzleY + dirY * proj;
+            const hitZ = localPlayer.z + dirZ * proj;
+            const horizDist = Math.hypot(hitX - cov.x, hitZ - cov.z);
             const hitRadius = Math.max(cov.width, cov.depth) * 0.52;
-            if (perpDist <= hitRadius) {
+            if (horizDist <= hitRadius && hitY >= -0.15 && hitY <= cov.height + 0.35) {
               closestDist = proj;
               hitCover = cov;
               hitOpponent = null;
@@ -962,16 +1130,22 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           }
         }
 
-        // Check Opponent intersections along ray (generous 1.05m tactical hitbox for crisp responsiveness)
+        // Check Opponent intersections along 3D ray (generous 1.05m horizontal & 1.25m vertical hitbox)
         for (const op of opponents.values()) {
           if (!op.alive) continue;
           if (propsRef.current.playMode === 'multiplayer' && op.isBot) continue;
+          const targetY = op.y + 1.15;
           const toOpX = op.x - localPlayer.x;
+          const toOpY = targetY - muzzleY;
           const toOpZ = op.z - localPlayer.z;
-          const proj = toOpX * dirX + toOpZ * dirZ;
+          const proj = toOpX * dirX + toOpY * dirY + toOpZ * dirZ;
           if (proj > 0.4 && proj < closestDist) {
-            const perpDist = Math.abs(toOpX * dirZ - toOpZ * dirX);
-            if (perpDist <= 1.05) {
+            const hitX = localPlayer.x + dirX * proj;
+            const hitY = muzzleY + dirY * proj;
+            const hitZ = localPlayer.z + dirZ * proj;
+            const horizDist = Math.hypot(hitX - op.x, hitZ - op.z);
+            const vertDist = Math.abs(hitY - targetY);
+            if (horizDist <= 1.08 && vertDist <= 1.25) {
               closestDist = proj;
               hitOpponent = op;
               hitCover = null;
@@ -981,7 +1155,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
 
         const endPos = new THREE.Vector3(
           localPlayer.x + dirX * closestDist,
-          1.32,
+          Math.max(0.05, muzzleY + dirY * closestDist),
           localPlayer.z + dirZ * closestDist
         );
         spawnTracer(muzzlePos, endPos, skinSpec.emissiveHex);
@@ -1077,7 +1251,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           JSON.stringify({
             type: 'combat:fire',
             origin: { x: muzzlePos.x, y: muzzlePos.y, z: muzzlePos.z },
-            dir: { x: forwardX, y: 0, z: forwardZ },
+            dir: { x: forwardX, y: forwardY, z: forwardZ },
             weaponId: localPlayer.weaponId,
             skinId: localPlayer.skinId,
           })
@@ -1089,9 +1263,12 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       }
     }
 
-    // Wire imperative controlsRef for HUD buttons & touch controls
+    // Wire imperative controlsRef for HUD buttons & dual-joystick touch controls
     controlsRef.current = {
       triggerFire: () => executeFire(),
+      setFireHeld: (held: boolean) => {
+        touchFireHeld = held;
+      },
       triggerUltimate: () => executeUltimate(),
       triggerDash: () => {
         justPressed.add('Space');
@@ -1108,8 +1285,19 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         touchMoveX = dx;
         touchMoveZ = dz;
       },
+      setTouchLook: (dx: number, dy: number) => {
+        touchLookX = dx;
+        touchLookY = dy;
+      },
+      setTouchElevate: (dir: number) => {
+        touchElevate = dir;
+      },
       addLookYaw: (deltaYaw: number) => {
         localPlayer.yaw -= deltaYaw;
+      },
+      reconnectLan: () => {
+        reconnectAttempt = 0;
+        connectWebSocket(true);
       },
       resetMatch: () => resetMatchState(),
     };
@@ -1139,14 +1327,34 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       keysPressed.clear();
       justPressed.clear();
       mouseDown = false;
+      touchFireHeld = false;
+      touchMoveX = 0;
+      touchMoveZ = 0;
+      touchLookX = 0;
+      touchLookY = 0;
+      touchElevate = 0;
     };
 
+    let canvasLookPointerId: number | null = null;
     let lastPointerX: number | null = null;
+    let lastPointerY: number | null = null;
+
     const onPointerDown = (e: PointerEvent) => {
       if (propsRef.current.gameState !== 'playing') return;
+      if (e.pointerType === 'touch') {
+        // Touch-drag anywhere on open 3D canvas rotates yaw + pitch smoothly without misfiring
+        if (canvasLookPointerId === null) {
+          canvasLookPointerId = e.pointerId;
+          lastPointerX = e.clientX;
+          lastPointerY = e.clientY;
+        }
+        return;
+      }
       if (e.button === 0) {
         mouseDown = true;
+        canvasLookPointerId = e.pointerId;
         lastPointerX = e.clientX;
+        lastPointerY = e.clientY;
         executeFire();
       }
     };
@@ -1155,12 +1363,21 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       if (propsRef.current.gameState !== 'playing') return;
       if (document.pointerLockElement === renderer.domElement) {
         localPlayer.yaw -= e.movementX * 0.0032;
-      } else if (lastPointerX !== null && e.buttons === 1) {
+        playerPitch = THREE.MathUtils.clamp(playerPitch - e.movementY * 0.0028, -1.05, 1.05);
+        return;
+      }
+      if (canvasLookPointerId !== null && e.pointerId === canvasLookPointerId && lastPointerX !== null && lastPointerY !== null) {
         const dx = e.clientX - lastPointerX;
-        localPlayer.yaw -= dx * 0.005;
+        const dy = e.clientY - lastPointerY;
+        const sensitivity = e.pointerType === 'touch' ? 0.0062 : 0.005;
+        localPlayer.yaw -= dx * sensitivity;
+        playerPitch = THREE.MathUtils.clamp(playerPitch - dy * sensitivity * 0.85, -1.05, 1.05);
         lastPointerX = e.clientX;
-      } else {
-        // Subtle horizontal cursor gaze steering so aiming works effortlessly without requiring PointerLock
+        lastPointerY = e.clientY;
+        return;
+      }
+      if (e.pointerType !== 'touch' && e.target === renderer.domElement) {
+        // Subtle horizontal cursor gaze steering on desktop mouse hover over canvas
         const rect = renderer.domElement.getBoundingClientRect();
         const normX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
         if (Math.abs(normX) > 0.35) {
@@ -1169,9 +1386,15 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       }
     };
 
-    const onPointerUp = () => {
-      mouseDown = false;
-      lastPointerX = null;
+    const onPointerUp = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch') {
+        mouseDown = false;
+      }
+      if (canvasLookPointerId === e.pointerId) {
+        canvasLookPointerId = null;
+        lastPointerX = null;
+        lastPointerY = null;
+      }
     };
 
     const onResize = () => {
@@ -1189,6 +1412,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
 
     if (!isSoftwareGl) {
       renderer.compile(scene, camera);
@@ -1201,6 +1425,8 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
     let lastTelemetryPush = 0;
     let prevBotCount = propsRef.current.botCount;
     let prevMaxHp = propsRef.current.maxHpSetting;
+    let prevPlayMode = propsRef.current.playMode;
+    let prevLanServerUrl = propsRef.current.lanServerUrl;
 
     function afterDraw(cb: () => void) {
       const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -1231,15 +1457,53 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
 
       const cfg = propsRef.current;
 
+      // Reconnect if custom LAN server URL changed
+      if (cfg.lanServerUrl !== prevLanServerUrl) {
+        prevLanServerUrl = cfg.lanServerUrl;
+        reconnectAttempt = 0;
+        connectWebSocket(true);
+      }
+
+      // Handle Practice <-> LAN Multiplayer mode switches cleanly
+      if (cfg.playMode !== prevPlayMode) {
+        prevPlayMode = cfg.playMode;
+        if (cfg.playMode === 'multiplayer') {
+          clearPracticeBots();
+          if (ws && wsConnected) {
+            joinRoomOverWs(cfg.roomCode);
+          } else {
+            connectWebSocket(true);
+          }
+        } else {
+          if (ws && wsConnected) {
+            ws.send(JSON.stringify({ type: 'room:leave' }));
+            activeRoomJoined = '';
+          }
+          clearRemotePeers();
+          spawnPracticeBots(cfg.botCount);
+        }
+      }
+
       // Sync room code if changed
-      if (ws && wsConnected && cfg.roomCode && cfg.roomCode !== activeRoomJoined) {
-        joinRoomOverWs(cfg.roomCode);
+      const normalizedRoom = (cfg.roomCode || 'LAN-ALPHA').trim().toUpperCase();
+      if (ws && wsConnected && normalizedRoom && normalizedRoom !== activeRoomJoined) {
+        joinRoomOverWs(normalizedRoom);
+      }
+
+      // Periodic WebSocket keep-alive ping every 15s
+      if (ws && wsConnected && now - lastPingTime > 15000) {
+        lastPingTime = now;
+        try {
+          ws.send(JSON.stringify({ type: 'ping' }));
+        } catch {}
       }
 
       // Sync bot count or max HP if changed in customizer
       if (cfg.botCount !== prevBotCount) {
         prevBotCount = cfg.botCount;
-        spawnPracticeBots(cfg.botCount);
+        if (cfg.playMode === 'practice') {
+          spawnPracticeBots(cfg.botCount);
+        }
       }
       if (cfg.maxHpSetting !== prevMaxHp) {
         prevMaxHp = cfg.maxHpSetting;
@@ -1321,16 +1585,28 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           }
         }
 
-        // Continuous fire when holding mouse button or Space/F
-        if (mouseDown && fireCooldown <= 0) {
+        // Continuous fire when holding mouse button or mobile FIRE trigger
+        if ((mouseDown || touchFireHeld) && fireCooldown <= 0) {
           executeFire();
         }
 
-        // Keyboard yaw turning (ArrowLeft / ArrowRight / Q/E look)
+        // Camera Look Input: Right Virtual Joystick (360° Yaw + Up/Down Pitch) & Keyboard
+        if (Math.abs(touchLookX) > 0.01) {
+          localPlayer.yaw -= touchLookX * 2.55 * simDt;
+        }
+        if (Math.abs(touchLookY) > 0.01) {
+          playerPitch = THREE.MathUtils.clamp(playerPitch + touchLookY * 1.95 * simDt, -1.05, 1.05);
+        }
         if (keysPressed.has('ArrowLeft')) localPlayer.yaw += 2.2 * simDt;
         if (keysPressed.has('ArrowRight')) localPlayer.yaw -= 2.2 * simDt;
+        if (keysPressed.has('KeyI') || keysPressed.has('PageUp')) {
+          playerPitch = THREE.MathUtils.clamp(playerPitch + 1.6 * simDt, -1.05, 1.05);
+        }
+        if (keysPressed.has('KeyK') || keysPressed.has('PageDown')) {
+          playerPitch = THREE.MathUtils.clamp(playerPitch - 1.6 * simDt, -1.05, 1.05);
+        }
 
-        // Movement Input Vector
+        // Movement Input Vector (WASD / Arrows + Left Virtual Joystick)
         let moveForward = 0;
         let moveRight = 0;
         if (keysPressed.has('KeyW') || keysPressed.has('ArrowUp')) moveForward += 1;
@@ -1348,8 +1624,41 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         }
 
         const isMoving = inputLen > 0.05;
-        const wantsSprint = isMoving && (keysPressed.has('ShiftLeft') || keysPressed.has('ShiftRight'));
+        const touchStickSprint = Math.hypot(touchMoveX, touchMoveZ) > 0.88;
+        const wantsSprint =
+          isMoving && (keysPressed.has('ShiftLeft') || keysPressed.has('ShiftRight') || touchStickSprint);
         const wantsDash = justPressed.has('Space');
+
+        // Vertical Movement (Jump / Jet-Boost UP & Descend / Crouch DOWN)
+        let elevateDir = touchElevate;
+        if (keysPressed.has('KeyV') || keysPressed.has('KeyU')) elevateDir += 1;
+        if (keysPressed.has('ControlLeft') || keysPressed.has('KeyX')) elevateDir -= 1;
+
+        if (elevateDir > 0) {
+          if (localPlayer.y <= 0.05 && playerVelY <= 0.5) {
+            playerVelY = 5.4;
+          } else {
+            playerVelY = THREE.MathUtils.damp(playerVelY, 4.6, 10, simDt);
+          }
+          localPlayer.y = Math.min(3.4, localPlayer.y + playerVelY * simDt);
+          if (localPlayer.y >= 3.4) playerVelY = 0;
+        } else if (elevateDir < 0) {
+          playerVelY = THREE.MathUtils.damp(playerVelY, -5.4, 12, simDt);
+          localPlayer.y = Math.max(-0.58, localPlayer.y + playerVelY * simDt);
+          if (localPlayer.y <= -0.58) playerVelY = 0;
+        } else {
+          if (localPlayer.y > 0.005) {
+            playerVelY = Math.max(-8.0, playerVelY - 10.5 * simDt);
+            localPlayer.y = Math.max(0, localPlayer.y + playerVelY * simDt);
+            if (localPlayer.y === 0) playerVelY = 0;
+          } else if (localPlayer.y < -0.005) {
+            playerVelY = 0;
+            localPlayer.y = THREE.MathUtils.damp(localPlayer.y, 0, 12, simDt);
+          } else {
+            localPlayer.y = 0;
+            playerVelY = 0;
+          }
+        }
 
         const preset = STAMINA_PRESETS[cfg.staminaPreset];
         const stamStep = stepStamina(localPlayer, preset, wantsSprint, wantsDash, simDt);
@@ -1378,12 +1687,13 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         localPlayer.x += worldMoveX * moveSpeed * simDt;
         localPlayer.z += worldMoveZ * moveSpeed * simDt;
 
-        // Clamp to Arena Perimeter & Resolve Cover Collisions
+        // Clamp to Arena Perimeter & Resolve Cover Collisions (skip cover collision if boosted above cover height)
         localPlayer.x = THREE.MathUtils.clamp(localPlayer.x, -ARENA_HALF_SIZE + 1.2, ARENA_HALF_SIZE - 1.2);
         localPlayer.z = THREE.MathUtils.clamp(localPlayer.z, -ARENA_HALF_SIZE + 1.2, ARENA_HALF_SIZE - 1.2);
 
         for (const cov of coversState) {
           if (cov.destroyed) continue;
+          if (localPlayer.y > cov.height - 0.25) continue;
           const col = resolveCircleAABB(
             localPlayer.x,
             localPlayer.z,
@@ -1397,7 +1707,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           localPlayer.z = col.z;
         }
 
-        // Smooth First-Person Camera + Viewmodel Bob & Recoil Damping
+        // Smooth First-Person Camera (with 3D Pitch & Vertical Elevation) + Viewmodel Bob & Recoil Damping
         recoilOffset = THREE.MathUtils.damp(recoilOffset, 0, 14, dt);
         cameraShakeTrauma = Math.max(0, cameraShakeTrauma - dt * 1.8);
         const shakeAmt = cameraShakeTrauma * cameraShakeTrauma * 0.12;
@@ -1405,11 +1715,19 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         const shakeY = (Math.random() - 0.5) * shakeAmt;
 
         const bobPhase = elapsedTotal * (wantsSprint ? 13 : 8.5);
-        const bobY = isMoving ? Math.sin(bobPhase) * 0.045 : Math.sin(elapsedTotal * 2) * 0.01;
-        const bobX = isMoving ? Math.cos(bobPhase * 0.5) * 0.03 : 0;
+        const bobY =
+          isMoving && Math.abs(localPlayer.y) < 0.1
+            ? Math.sin(bobPhase) * 0.045
+            : Math.sin(elapsedTotal * 2) * 0.01;
+        const bobX = isMoving && Math.abs(localPlayer.y) < 0.1 ? Math.cos(bobPhase * 0.5) * 0.03 : 0;
 
-        camera.position.set(localPlayer.x + shakeX, 1.62 + bobY + shakeY, localPlayer.z);
-        camera.rotation.set(recoilOffset * 0.35, localPlayer.yaw, 0, 'YXZ');
+        camera.position.set(localPlayer.x + shakeX, 1.62 + localPlayer.y + bobY + shakeY, localPlayer.z);
+        camera.rotation.set(
+          THREE.MathUtils.clamp(playerPitch + recoilOffset * 0.35, -1.2, 1.2),
+          localPlayer.yaw,
+          0,
+          'YXZ'
+        );
 
         fpWeaponHolder.position.set(
           0.32 + bobX,
@@ -1442,10 +1760,10 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           }
         }
 
-        // Step AI Bots (in Practice Mode, or as warm-up bots when multiplayer room has < 2 humans)
+        // Step AI Bots (strictly in Practice Mode; LAN Multiplayer uses real synced human opponents)
         let concurrentBotAttackers = 0;
         for (const op of opponents.values()) {
-          if (cfg.playMode === 'multiplayer' && op.isBot && opponents.size > cfg.botCount) {
+          if (cfg.playMode === 'multiplayer' && op.isBot) {
             op.alive = false;
             syncOpponentMesh(op);
             continue;
@@ -1686,6 +2004,8 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           activeOpponents: liveOpponents,
           connectedPeers: humanPeers,
           wsConnected,
+          lanStatus,
+          lanError,
           arStreamStatus: arStatusRef.current,
           killFeedText,
         });
@@ -1703,9 +2023,13 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
     frameId = requestAnimationFrame(tick);
 
     return () => {
+      disposed = true;
+      clearReconnectTimer();
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
-      if (ws) ws.close();
+      if (ws) {
+        try { ws.close(); } catch {}
+      }
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
@@ -1713,6 +2037,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
       renderer.dispose();
       if (renderer.domElement.parentNode === mount) {
         mount.removeChild(renderer.domElement);
@@ -1721,7 +2046,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
   }, []);
 
   return (
-    <div className="fixed inset-0 w-full h-full overflow-hidden bg-slate-950">
+    <div className="fixed inset-0 w-full h-full overflow-hidden bg-slate-950 touch-none">
       {/* Rear Camera Mixed Reality Passthrough Layer */}
       {arPassthrough && (
         <div className="absolute inset-0 pointer-events-none overflow-hidden">
@@ -1760,7 +2085,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       )}
 
       {/* Isolated Three.js WebGL Mount Container */}
-      <div ref={canvasMountRef} className="absolute inset-0 w-full h-full" />
+      <div ref={canvasMountRef} className="absolute inset-0 w-full h-full touch-none" />
     </div>
   );
 };

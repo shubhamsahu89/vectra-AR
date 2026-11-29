@@ -99,6 +99,18 @@ async function startServer() {
   const app = express();
   app.use(express.json());
 
+  // Allow cross-origin LAN requests from Android APK (http://localhost) and same-network devices
+  app.use((req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (req.method === 'OPTIONS') {
+      res.sendStatus(204);
+      return;
+    }
+    next();
+  });
+
   const httpServer = createServer(app);
   const wss = new WebSocketServer({ noServer: true });
 
@@ -111,18 +123,30 @@ async function startServer() {
     }
   });
 
-  app.get('/api/network-info', (_req, res) => {
-    const activeRooms = Array.from(rooms.values()).map((r) => ({
-      roomId: r.roomId,
-      playerCount: r.players.size,
-      maxHp: r.maxHp,
-      staminaPreset: r.staminaPreset,
-    }));
-    res.json({
+  const buildNetworkPayload = () => {
+    const activeRooms = Array.from(rooms.values())
+      .filter((r) => r.players.size > 0)
+      .map((r) => ({
+        roomId: r.roomId,
+        playerCount: r.players.size,
+        maxHp: r.maxHp,
+        staminaPreset: r.staminaPreset,
+      }));
+    return {
+      ok: true,
       localIPs: getLocalNetworkIPs(),
       appUrl: process.env.APP_URL || '',
       activeRooms,
-    });
+      serverTime: Date.now(),
+    };
+  };
+
+  app.get('/api/ping', (_req, res) => {
+    res.json(buildNetworkPayload());
+  });
+
+  app.get('/api/network-info', (_req, res) => {
+    res.json(buildNetworkPayload());
   });
 
   app.get('/api/android-apk-bundle', async (_req, res) => {
@@ -232,6 +256,27 @@ async function startServer() {
             },
             playerId
           );
+          return;
+        }
+
+        if (msg.type === 'room:leave') {
+          if (currentRoom && currentPlayerId) {
+            currentRoom.players.delete(currentPlayerId);
+            currentRoom.clients.delete(currentPlayerId);
+            broadcastToRoom(currentRoom, {
+              type: 'player:left',
+              playerId: currentPlayerId,
+            });
+            currentRoom = null;
+            currentPlayerId = '';
+          }
+          return;
+        }
+
+        if (msg.type === 'ping') {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+          }
           return;
         }
 

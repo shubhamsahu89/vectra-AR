@@ -27,6 +27,15 @@ export default function App() {
   );
   const [playMode, setPlayMode] = useState<PlayMode>('practice');
   const [roomCode, setRoomCode] = useState<string>('LAN-ALPHA');
+  const [lanServerUrl, setLanServerUrl] = useState<string>(() => {
+    try {
+      return typeof window !== 'undefined'
+        ? window.localStorage.getItem('vectra_lan_server_url') || ''
+        : '';
+    } catch {
+      return '';
+    }
+  });
   const [playerName, setPlayerName] = useState<string>('OPERATIVE-01');
   const [characterId, setCharacterId] = useState<CharacterId>('vanguard');
   const [weaponId, setWeaponId] = useState<WeaponId>('carbine');
@@ -35,6 +44,14 @@ export default function App() {
   const [staminaPreset, setStaminaPreset] = useState<StaminaPresetId>('tactical');
   const [botCount, setBotCount] = useState<number>(3);
   const [arPassthrough, setArPassthrough] = useState<boolean>(true);
+  const [showTouchControls, setShowTouchControls] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return (
+      window.matchMedia('(pointer: coarse)').matches ||
+      navigator.maxTouchPoints > 0 ||
+      window.innerWidth < 1024
+    );
+  });
   const [runSummary, setRunSummary] = useState<RunSummary | null>(null);
 
   const [telemetry, setTelemetry] = useState<HudTelemetry>({
@@ -58,11 +75,22 @@ export default function App() {
     activeOpponents: 3,
     connectedPeers: 0,
     wsConnected: false,
+    lanStatus: 'offline',
+    lanError: '',
     arStreamStatus: 'synthetic-ar',
     killFeedText: 'ARENA LINK ESTABLISHED · READY FOR ENGAGEMENT',
   });
 
   const controlsRef = useRef<ArenaControlsRef | null>(null);
+
+  // Persist LAN host URL for Android APK and browser sessions
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('vectra_lan_server_url', lanServerUrl);
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+  }, [lanServerUrl]);
 
   // Sync game state to document.body.dataset.state immediately
   useEffect(() => {
@@ -111,13 +139,19 @@ export default function App() {
     setGameState('gameover');
   }, []);
 
-  // Global keyboard shortcuts for Title Start (Enter/Space), Pause (Escape/P), AR Cam (C), Mute (M)
+  const handleReconnectLan = useCallback(() => {
+    controlsRef.current?.reconnectLan();
+  }, []);
+
+  // Global keyboard shortcuts for Title Start (Enter/Space), Settings/Pause (Escape/P), AR Cam (C), Mute (M)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || targetEl?.closest('[role="dialog"]')) return;
 
       if (gameState === 'title' && (e.code === 'Enter' || e.code === 'Space')) {
+        if (document.querySelector('[role="dialog"]')) return;
         e.preventDefault();
         startGame();
         return;
@@ -146,6 +180,7 @@ export default function App() {
         gameState={gameState}
         playMode={playMode}
         roomCode={roomCode}
+        lanServerUrl={lanServerUrl}
         playerName={playerName}
         characterId={characterId}
         weaponId={weaponId}
@@ -167,6 +202,8 @@ export default function App() {
           setPlayMode={setPlayMode}
           roomCode={roomCode}
           setRoomCode={setRoomCode}
+          lanServerUrl={lanServerUrl}
+          setLanServerUrl={setLanServerUrl}
           playerName={playerName}
           setPlayerName={setPlayerName}
           characterId={characterId}
@@ -183,18 +220,26 @@ export default function App() {
           setBotCount={setBotCount}
           arPassthrough={arPassthrough}
           setArPassthrough={setArPassthrough}
-          wsConnected={telemetry.wsConnected}
-          connectedPeers={telemetry.connectedPeers}
+          showTouchControls={showTouchControls}
+          setShowTouchControls={setShowTouchControls}
+          telemetry={telemetry}
+          onReconnectLan={handleReconnectLan}
           onStartGame={startGame}
         />
       )}
 
-      {/* Playing / Paused / Game Over HUD & Modals */}
+      {/* Playing / Paused / Game Over HUD & Settings Modal */}
       {gameState !== 'title' && (
         <GameHud
           gameState={gameState}
           playMode={playMode}
+          setPlayMode={setPlayMode}
           roomCode={roomCode}
+          setRoomCode={setRoomCode}
+          lanServerUrl={lanServerUrl}
+          setLanServerUrl={setLanServerUrl}
+          playerName={playerName}
+          setPlayerName={setPlayerName}
           characterId={characterId}
           weaponId={weaponId}
           skinId={skinId}
@@ -203,8 +248,12 @@ export default function App() {
           setMaxHpSetting={setMaxHpSetting}
           staminaPreset={staminaPreset}
           setStaminaPreset={setStaminaPreset}
+          botCount={botCount}
+          setBotCount={setBotCount}
           arPassthrough={arPassthrough}
           setArPassthrough={setArPassthrough}
+          showTouchControls={showTouchControls}
+          setShowTouchControls={setShowTouchControls}
           telemetry={telemetry}
           runSummary={runSummary}
           controlsRef={controlsRef}

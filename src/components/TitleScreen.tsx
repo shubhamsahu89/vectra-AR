@@ -9,14 +9,18 @@ import {
   SkinId,
   StaminaPresetId,
 } from '../game/rules';
-import { PlayMode } from './ArenaCanvas';
+import { PlayMode, HudTelemetry } from './ArenaCanvas';
 import { AndroidApkModal } from './AndroidApkModal';
+import { SettingsModal } from './SettingsModal';
+import { ActiveLanRoom, probeLanServer, resolveLanTarget } from '../game/network';
 
 interface TitleScreenProps {
   playMode: PlayMode;
   setPlayMode: (m: PlayMode) => void;
   roomCode: string;
   setRoomCode: (code: string) => void;
+  lanServerUrl: string;
+  setLanServerUrl: (url: string) => void;
   playerName: string;
   setPlayerName: (name: string) => void;
   characterId: CharacterId;
@@ -33,8 +37,10 @@ interface TitleScreenProps {
   setBotCount: (n: number) => void;
   arPassthrough: boolean;
   setArPassthrough: (v: boolean) => void;
-  wsConnected: boolean;
-  connectedPeers: number;
+  showTouchControls: boolean;
+  setShowTouchControls: (v: boolean) => void;
+  telemetry: HudTelemetry;
+  onReconnectLan: () => void;
   onStartGame: () => void;
 }
 
@@ -45,6 +51,8 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   setPlayMode,
   roomCode,
   setRoomCode,
+  lanServerUrl,
+  setLanServerUrl,
   playerName,
   setPlayerName,
   characterId,
@@ -61,25 +69,58 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   setBotCount,
   arPassthrough,
   setArPassthrough,
-  wsConnected,
-  connectedPeers,
+  showTouchControls,
+  setShowTouchControls,
+  telemetry,
+  onReconnectLan,
   onStartGame,
 }) => {
   const [activeTab, setActiveTab] = useState<CustomizerTab>('operative');
   const [lanIps, setLanIps] = useState<string[]>([]);
+  const [activeRooms, setActiveRooms] = useState<ActiveLanRoom[]>([]);
+  const [hostDraft, setHostDraft] = useState<string>(lanServerUrl);
+  const [probing, setProbing] = useState<boolean>(false);
+  const [probeMessage, setProbeMessage] = useState<string>('');
   const [apkModalOpen, setApkModalOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   useEffect(() => {
-    fetch('/api/network-info')
-      .then((r) => r.json())
-      .then((data) => {
-        if (Array.isArray(data?.localIPs)) {
-          setLanIps(data.localIPs);
-        }
-      })
-      .catch(() => {});
-  }, []);
+    setHostDraft(lanServerUrl);
+  }, [lanServerUrl]);
 
+  useEffect(() => {
+    let cancelled = false;
+    probeLanServer(lanServerUrl).then((res) => {
+      if (cancelled) return;
+      if (res.ok) {
+        setLanIps(res.localIPs);
+        setActiveRooms(res.activeRooms);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [lanServerUrl]);
+
+  const handleConnectLanHost = async () => {
+    const trimmed = hostDraft.trim();
+    setLanServerUrl(trimmed);
+    setProbing(true);
+    setProbeMessage('Testing LAN host...');
+    const res = await probeLanServer(trimmed);
+    setProbing(false);
+    if (res.ok) {
+      setLanIps(res.localIPs);
+      setActiveRooms(res.activeRooms);
+      setProbeMessage('Host reachable! Joining LAN room...');
+      setPlayMode('multiplayer');
+      setTimeout(() => onReconnectLan(), 80);
+    } else {
+      setProbeMessage(res.error || 'Could not reach LAN host.');
+    }
+  };
+
+  const lanTarget = resolveLanTarget(hostDraft);
   const currentChar = CHARACTERS[characterId];
   const currentWeapon = WEAPONS[weaponId];
   const currentSkin = SKINS[skinId];
@@ -135,14 +176,28 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
               </div>
             </div>
 
-            {/* Quick Rear Camera Passthrough + Android APK Buttons */}
+            {/* Settings & Quick AR Controls */}
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setApkModalOpen(true)}
-                className="px-3 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 border bg-amber-500/20 text-amber-300 border-amber-500/50 hover:bg-amber-500/30 cursor-pointer"
+                onClick={() => setSettingsOpen(true)}
+                className="px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 border bg-slate-900 text-slate-100 border-slate-700 hover:bg-slate-800 hover:border-amber-400 cursor-pointer flex items-center gap-1.5"
               >
-                Android APK
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <circle cx="12" cy="12" r="3" />
+                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                </svg>
+                <span>Settings</span>
               </button>
               <button
                 type="button"
@@ -153,7 +208,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                     : 'bg-slate-900 text-slate-300 border-slate-700 hover:bg-slate-800'
                 }`}
               >
-                {arPassthrough ? 'Rear AR Cam: On' : 'Rear AR Cam: Off'}
+                {arPassthrough ? 'AR Cam: On' : 'AR Cam: Off'}
               </button>
             </div>
           </div>
@@ -163,24 +218,36 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
             <button
               type="button"
               onClick={() => setPlayMode('practice')}
-              className={`py-2 px-3 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+              className={`py-2 px-3 rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                 playMode === 'practice'
                   ? 'bg-amber-500 text-slate-950 shadow-sm'
                   : 'text-slate-300 hover:text-white'
               }`}
             >
-              Offline Practice (AI Bots)
+              Practice Local (AI Bots)
             </button>
             <button
               type="button"
-              onClick={() => setPlayMode('multiplayer')}
-              className={`py-2 px-3 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+              onClick={() => {
+                setPlayMode('multiplayer');
+                setActiveTab('network');
+                onReconnectLan();
+              }}
+              className={`py-2 px-3 rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                 playMode === 'multiplayer'
                   ? 'bg-sky-400 text-slate-950 shadow-sm'
                   : 'text-slate-300 hover:text-white'
               }`}
             >
-              LAN Multiplayer ({wsConnected ? `Room ${roomCode}` : 'Connecting'})
+              LAN Multiplayer (
+              {telemetry.wsConnected
+                ? `${roomCode} · ${telemetry.connectedPeers + 1}`
+                : telemetry.lanStatus === 'needs-host'
+                  ? 'Set Host IP'
+                  : telemetry.lanStatus === 'connecting'
+                    ? 'Connecting'
+                    : 'Setup'}
+              )
             </button>
           </div>
 
@@ -434,21 +501,83 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 </label>
               </div>
 
-              <div className="p-3 rounded-lg bg-slate-900/90 border border-slate-800 text-xs text-slate-300 space-y-1">
-                <div className="flex items-center justify-between">
-                  <span>WebSocket Sync Server:</span>
-                  <span className="font-mono-tabular text-sky-300">
-                    {wsConnected ? `Connected · ${connectedPeers + 1} in Room ${roomCode}` : 'Offline Practice Fallback'}
+              {/* LAN Host IP / Server URL (Required on Android APK, optional on web) */}
+              <div className="space-y-1.5">
+                <label className="block">
+                  <span className="text-xs text-slate-300 block mb-1">
+                    LAN Host IP / Server URL (blank = Auto on browser)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      placeholder="e.g. 192.168.1.15:3000"
+                      value={hostDraft}
+                      onChange={(e) => setHostDraft(e.target.value)}
+                      className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono-tabular text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+                    />
+                    <button
+                      type="button"
+                      disabled={probing}
+                      onClick={handleConnectLanHost}
+                      className="px-3.5 py-2 rounded-lg bg-sky-400 hover:bg-sky-300 text-slate-950 font-display font-bold text-xs uppercase tracking-wider cursor-pointer whitespace-nowrap"
+                    >
+                      {probing ? 'Testing...' : 'Connect'}
+                    </button>
+                  </div>
+                </label>
+                {probeMessage && (
+                  <div className="text-[11px] text-amber-300 font-medium">{probeMessage}</div>
+                )}
+              </div>
+
+              <div className="p-3 rounded-lg bg-slate-900/90 border border-slate-800 text-xs text-slate-300 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span>LAN Sync Status:</span>
+                  <span
+                    className={`font-mono-tabular font-semibold ${
+                      telemetry.wsConnected
+                        ? 'text-emerald-400'
+                        : telemetry.lanStatus === 'connecting'
+                          ? 'text-sky-300'
+                          : 'text-amber-400'
+                    }`}
+                  >
+                    {telemetry.wsConnected
+                      ? `Connected · ${telemetry.connectedPeers + 1} in ${roomCode}`
+                      : telemetry.lanStatus === 'needs-host'
+                        ? 'Enter Host IP above'
+                        : telemetry.lanStatus === 'connecting'
+                          ? 'Connecting...'
+                          : telemetry.lanError || 'Not connected'}
                   </span>
                 </div>
+                <div className="text-[11px] text-slate-400 font-mono-tabular truncate">
+                  Target: {lanTarget.displayHost}
+                </div>
                 {lanIps.length > 0 && (
-                  <div className="text-[11px] text-slate-400 truncate">
-                    Same-Network Join URL: http://{lanIps[0]}:3000 (Room: {roomCode})
+                  <div className="text-[11px] text-slate-300 font-mono-tabular truncate">
+                    Same-Wi-Fi Host URL: http://{lanIps[0]}:3000
                   </div>
                 )}
-                <div className="text-[11px] text-slate-400">
-                  Players on phones, tablets, or laptops on the same network synchronize positions, destructible cover, and combat in real time.
-                </div>
+                {activeRooms.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    <span className="text-[11px] text-slate-400">Active Rooms:</span>
+                    {activeRooms.map((r) => (
+                      <button
+                        key={r.roomId}
+                        type="button"
+                        onClick={() => {
+                          setRoomCode(r.roomId);
+                          setPlayMode('multiplayer');
+                          onReconnectLan();
+                        }}
+                        className="px-2 py-0.5 rounded bg-slate-950 border border-sky-500/50 text-[11px] font-mono-tabular text-sky-300 hover:bg-slate-800 cursor-pointer"
+                      >
+                        {r.roomId} ({r.playerCount})
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -511,6 +640,39 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
           WASD / Left Stick Move · Shift Sprint · Space Dash · Tap / Left Click Fire · Q / E Ultimate · 1-3 Weapons · R Reload · P Pause
         </p>
       </div>
+
+      {/* Settings Section Modal (Accessible from Lobby) */}
+      <SettingsModal
+        isOpen={settingsOpen}
+        inMatch={false}
+        playMode={playMode}
+        setPlayMode={setPlayMode}
+        roomCode={roomCode}
+        setRoomCode={setRoomCode}
+        lanServerUrl={lanServerUrl}
+        setLanServerUrl={setLanServerUrl}
+        playerName={playerName}
+        setPlayerName={setPlayerName}
+        skinId={skinId}
+        setSkinId={setSkinId}
+        maxHpSetting={maxHpSetting}
+        setMaxHpSetting={setMaxHpSetting}
+        staminaPreset={staminaPreset}
+        setStaminaPreset={setStaminaPreset}
+        botCount={botCount}
+        setBotCount={setBotCount}
+        arPassthrough={arPassthrough}
+        setArPassthrough={setArPassthrough}
+        showTouchControls={showTouchControls}
+        setShowTouchControls={setShowTouchControls}
+        telemetry={telemetry}
+        onReconnectLan={onReconnectLan}
+        onBack={() => setSettingsOpen(false)}
+        onOpenApkModal={() => {
+          setSettingsOpen(false);
+          setApkModalOpen(true);
+        }}
+      />
 
       {/* Android APK & Mobile Installer Modal */}
       <AndroidApkModal
