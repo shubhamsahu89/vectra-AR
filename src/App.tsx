@@ -15,6 +15,8 @@ import {
 } from './components/ArenaCanvas';
 import { TitleScreen } from './components/TitleScreen';
 import { GameHud } from './components/GameHud';
+import { HudLayoutEditor } from './components/HudLayoutEditor';
+import { HudLayoutState, loadHudLayout, saveHudLayout } from './game/hudLayout';
 import { soundFX } from './game/sound';
 
 export default function App() {
@@ -52,6 +54,8 @@ export default function App() {
       window.innerWidth < 1024
     );
   });
+  const [hudLayout, setHudLayout] = useState<HudLayoutState>(() => loadHudLayout());
+  const [hudEditorOpen, setHudEditorOpen] = useState<boolean>(false);
   const [runSummary, setRunSummary] = useState<RunSummary | null>(null);
 
   const [telemetry, setTelemetry] = useState<HudTelemetry>({
@@ -91,6 +95,11 @@ export default function App() {
       // Ignore storage quota / privacy mode errors
     }
   }, [lanServerUrl]);
+
+  // Persist Custom HUD layout across sessions
+  useEffect(() => {
+    saveHudLayout(hudLayout);
+  }, [hudLayout]);
 
   // Sync game state to document.body.dataset.state immediately
   useEffect(() => {
@@ -143,9 +152,26 @@ export default function App() {
     controlsRef.current?.reconnectLan();
   }, []);
 
+  const handleOpenHudEditor = useCallback(() => {
+    setHudEditorOpen(true);
+  }, []);
+
+  const handleSaveHudLayout = useCallback((next: HudLayoutState) => {
+    setHudLayout(next);
+    setHudEditorOpen(false);
+  }, []);
+
   // Global keyboard shortcuts for Title Start (Enter/Space), Settings/Pause (Escape/P), AR Cam (C), Mute (M)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (hudEditorOpen) {
+        if (e.code === 'Escape') {
+          e.preventDefault();
+          setHudEditorOpen(false);
+        }
+        return;
+      }
+
       const targetEl = e.target as HTMLElement | null;
       const tag = targetEl?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || targetEl?.closest('[role="dialog"]')) return;
@@ -171,7 +197,7 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [gameState, startGame, handlePauseToggle]);
+  }, [gameState, hudEditorOpen, startGame, handlePauseToggle]);
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-slate-950">
@@ -189,6 +215,7 @@ export default function App() {
         staminaPreset={staminaPreset}
         botCount={botCount}
         arPassthrough={arPassthrough}
+        lookSensitivity={hudLayout.lookSensitivity}
         onWeaponChange={setWeaponId}
         onTelemetry={setTelemetry}
         onGameOver={handleGameOver}
@@ -196,7 +223,7 @@ export default function App() {
       />
 
       {/* Title Screen Overlay */}
-      {gameState === 'title' && (
+      {gameState === 'title' && !hudEditorOpen && (
         <TitleScreen
           playMode={playMode}
           setPlayMode={setPlayMode}
@@ -222,6 +249,9 @@ export default function App() {
           setArPassthrough={setArPassthrough}
           showTouchControls={showTouchControls}
           setShowTouchControls={setShowTouchControls}
+          hudLayout={hudLayout}
+          setHudLayout={setHudLayout}
+          onOpenHudEditor={handleOpenHudEditor}
           telemetry={telemetry}
           onReconnectLan={handleReconnectLan}
           onStartGame={startGame}
@@ -229,7 +259,7 @@ export default function App() {
       )}
 
       {/* Playing / Paused / Game Over HUD & Settings Modal */}
-      {gameState !== 'title' && (
+      {gameState !== 'title' && !hudEditorOpen && (
         <GameHud
           gameState={gameState}
           playMode={playMode}
@@ -254,6 +284,9 @@ export default function App() {
           setArPassthrough={setArPassthrough}
           showTouchControls={showTouchControls}
           setShowTouchControls={setShowTouchControls}
+          hudLayout={hudLayout}
+          setHudLayout={setHudLayout}
+          onOpenHudEditor={handleOpenHudEditor}
           telemetry={telemetry}
           runSummary={runSummary}
           controlsRef={controlsRef}
@@ -262,6 +295,14 @@ export default function App() {
           onReturnTitle={handleReturnTitle}
         />
       )}
+
+      {/* Full-Screen Interactive Custom HUD Layout Editor */}
+      <HudLayoutEditor
+        isOpen={hudEditorOpen}
+        layout={hudLayout}
+        onSave={handleSaveHudLayout}
+        onCancel={() => setHudEditorOpen(false)}
+      />
     </div>
   );
 }

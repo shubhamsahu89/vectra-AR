@@ -7,6 +7,12 @@ import {
 } from '../game/rules';
 import { PlayMode, HudTelemetry } from './ArenaCanvas';
 import { ActiveLanRoom, probeLanServer, resolveLanTarget } from '../game/network';
+import {
+  HUD_PRESET_INFO,
+  HudLayoutPresetId,
+  HudLayoutState,
+  getPresetLayout,
+} from '../game/hudLayout';
 import { soundFX } from '../game/sound';
 
 interface SettingsModalProps {
@@ -32,6 +38,9 @@ interface SettingsModalProps {
   setArPassthrough: (v: boolean) => void;
   showTouchControls: boolean;
   setShowTouchControls: (v: boolean) => void;
+  hudLayout: HudLayoutState;
+  setHudLayout: (next: HudLayoutState) => void;
+  onOpenHudEditor: () => void;
   telemetry: HudTelemetry;
   onReconnectLan: () => void;
   onBack: () => void;
@@ -65,6 +74,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   setArPassthrough,
   showTouchControls,
   setShowTouchControls,
+  hudLayout,
+  setHudLayout,
+  onOpenHudEditor,
   telemetry,
   onReconnectLan,
   onBack,
@@ -385,11 +397,89 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         {/* TAB 2: CONTROLS, AUDIO & AR DISPLAY */}
         {activeTab === 'controls' && (
           <div className="space-y-2.5">
+            {/* Custom HUD Layout Editor Card */}
+            <div className="p-3 rounded-lg bg-slate-900 border border-amber-500/40 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold text-slate-100">
+                    Custom HUD Controls
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    Drag, resize &amp; adjust opacity of every joystick, button &amp; bar
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="btn-edit-custom-hud"
+                  onClick={onOpenHudEditor}
+                  className="px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-display font-bold text-xs uppercase tracking-wider whitespace-nowrap cursor-pointer"
+                >
+                  Customize HUD
+                </button>
+              </div>
+
+              {/* Quick Comfort Presets */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                {(Object.keys(HUD_PRESET_INFO) as HudLayoutPresetId[]).map((pid) => {
+                  const active = hudLayout.presetId === pid;
+                  return (
+                    <button
+                      key={pid}
+                      type="button"
+                      onClick={() =>
+                        setHudLayout(
+                          getPresetLayout(
+                            pid,
+                            hudLayout.lookSensitivity,
+                            hudLayout.snapToGrid
+                          )
+                        )
+                      }
+                      className={`py-1.5 px-2 rounded-md border text-[11px] font-semibold truncate cursor-pointer ${
+                        active
+                          ? 'bg-sky-500/20 border-sky-400 text-sky-300'
+                          : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      {HUD_PRESET_INFO[pid].name.split(' ')[0]}
+                      {pid === 'claw' ? ' Claw' : pid === 'default' ? ' Std' : ''}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Look Joystick Sensitivity */}
+              <div className="flex items-center justify-between gap-3 pt-1">
+                <span className="text-[11px] text-slate-300 whitespace-nowrap">
+                  Look Joystick Speed
+                </span>
+                <div className="flex items-center gap-2 flex-1 max-w-[220px]">
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={2.0}
+                    step={0.05}
+                    value={hudLayout.lookSensitivity}
+                    onChange={(e) =>
+                      setHudLayout({
+                        ...hudLayout,
+                        lookSensitivity: Number(e.target.value),
+                      })
+                    }
+                    className="flex-1 accent-sky-400 cursor-pointer"
+                  />
+                  <span className="font-mono-tabular text-xs font-semibold text-sky-300 w-9 text-right">
+                    {hudLayout.lookSensitivity.toFixed(1)}x
+                  </span>
+                </div>
+              </div>
+            </div>
+
             <div className="flex items-center justify-between p-3 rounded-lg bg-slate-900 border border-slate-800">
               <div>
                 <div className="text-xs font-semibold text-slate-100">On-Screen Dual Joysticks</div>
                 <div className="text-[11px] text-slate-400">
-                  Left Walk stick, Right 360° Look stick, UP/DN & FIRE buttons
+                  Left Walk stick, Right 360° Look stick, UP/DN &amp; FIRE buttons
                 </div>
               </div>
               <button

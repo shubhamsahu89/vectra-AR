@@ -17,6 +17,7 @@ import {
 } from './ArenaCanvas';
 import { VirtualJoystick } from './VirtualJoystick';
 import { SettingsModal } from './SettingsModal';
+import { HudLayoutState, getHudElementStyle } from '../game/hudLayout';
 
 interface GameHudProps {
   gameState: GameState;
@@ -42,6 +43,9 @@ interface GameHudProps {
   setArPassthrough: (v: boolean) => void;
   showTouchControls: boolean;
   setShowTouchControls: (v: boolean) => void;
+  hudLayout: HudLayoutState;
+  setHudLayout: (next: HudLayoutState) => void;
+  onOpenHudEditor: () => void;
   telemetry: HudTelemetry;
   runSummary: RunSummary | null;
   controlsRef: React.MutableRefObject<ArenaControlsRef | null>;
@@ -74,6 +78,9 @@ export const GameHud: React.FC<GameHudProps> = ({
   setArPassthrough,
   showTouchControls,
   setShowTouchControls,
+  hudLayout,
+  setHudLayout,
+  onOpenHudEditor,
   telemetry,
   runSummary,
   controlsRef,
@@ -160,96 +167,9 @@ export const GameHud: React.FC<GameHudProps> = ({
         </div>
       )}
 
-      {/* CLEAN PLAYING HUD: Top-Left = Life & Stamina Only */}
+      {/* ALWAYS-ACCESSIBLE PINNED SETTINGS BUTTON (Top-Right) */}
       {gameState === 'playing' && (
-        <div className="fixed top-2.5 left-2.5 sm:top-4 sm:left-4 w-[164px] sm:w-[228px]">
-          <div
-            className="px-2.5 py-2 sm:px-3 sm:py-2.5 rounded-xl border border-slate-700/75 shadow-lg space-y-1.5"
-            style={{ backgroundColor: 'rgba(9, 13, 22, 0.78)' }}
-          >
-            {/* Life Bar */}
-            <div>
-              <div className="flex items-baseline justify-between gap-2 mb-1">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                  LIFE
-                </span>
-                <div className="flex items-baseline gap-1 font-mono-tabular">
-                  <span className="text-base sm:text-lg font-bold text-slate-50 leading-none">
-                    {Math.round(telemetry.hp)}
-                  </span>
-                  <span className="text-[10px] text-slate-400">/{telemetry.maxHp}</span>
-                  {telemetry.shield > 0 && (
-                    <span className="text-[10px] font-bold text-amber-400">
-                      +{Math.round(telemetry.shield)}
-                    </span>
-                  )}
-                </div>
-              </div>
-              <div className="relative w-full h-2 rounded-xs bg-slate-900 overflow-hidden">
-                <div
-                  className="absolute inset-y-0 left-0 bg-rose-500/70 transition-all duration-300"
-                  style={{ width: `${ghostHpPct}%` }}
-                />
-                <div
-                  className="absolute inset-y-0 left-0 bg-emerald-400 transition-all duration-75"
-                  style={{ width: `${hpPct}%` }}
-                />
-              </div>
-            </div>
-
-            {/* Stamina Bar */}
-            <div>
-              <div className="flex items-center justify-between text-[10px] mb-1">
-                <span className="font-bold uppercase tracking-wider text-slate-400">
-                  STAMINA {telemetry.exhausted ? '· LOW' : ''}
-                </span>
-                <span className="font-mono-tabular font-semibold text-sky-300">
-                  {Math.round(telemetry.stamina)}
-                </span>
-              </div>
-              <div className="relative w-full h-1.5 rounded-xs bg-slate-900 overflow-hidden">
-                <div
-                  className="absolute inset-y-0 left-0 bg-amber-400/50 transition-all duration-300"
-                  style={{ width: `${ghostStamPct}%` }}
-                />
-                <div
-                  className={`absolute inset-y-0 left-0 transition-all duration-75 ${
-                    telemetry.exhausted ? 'bg-rose-500' : 'bg-sky-400'
-                  }`}
-                  style={{ width: `${stamPct}%` }}
-                />
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* CLEAN PLAYING HUD: Top-Right = Points / Elims + Single Settings Button */}
-      {gameState === 'playing' && (
-        <div className="fixed top-2.5 right-2.5 sm:top-4 sm:right-4 flex items-center gap-2">
-          <div
-            className="px-2.5 py-1.5 sm:px-3.5 sm:py-2 rounded-xl border border-slate-700/75 flex items-center gap-3 shadow-lg"
-            style={{ backgroundColor: 'rgba(9, 13, 22, 0.78)' }}
-          >
-            <div>
-              <div className="text-[9px] font-bold uppercase tracking-wider text-slate-400">
-                POINTS
-              </div>
-              <div className="text-sm sm:text-lg font-bold font-mono-tabular text-amber-400 leading-tight">
-                {telemetry.score}
-              </div>
-            </div>
-            <div>
-              <div className="text-[9px] font-bold uppercase tracking-wider text-slate-400">
-                ELIMS
-              </div>
-              <div className="text-sm sm:text-lg font-bold font-mono-tabular text-slate-100 leading-tight">
-                {telemetry.eliminations}
-                <span className="text-[10px] text-slate-400">/10</span>
-              </div>
-            </div>
-          </div>
-
+        <div className="fixed top-2.5 right-2.5 sm:top-4 sm:right-4 z-30 pointer-events-auto">
           <button
             type="button"
             tabIndex={-1}
@@ -260,7 +180,7 @@ export const GameHud: React.FC<GameHudProps> = ({
               e.currentTarget.blur();
               onPauseToggle();
             }}
-            className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl border border-slate-700/85 bg-slate-900/88 hover:bg-slate-800 text-slate-200 hover:text-amber-400 flex items-center justify-center transition-colors shadow-lg pointer-events-auto cursor-pointer"
+            className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl border border-slate-700/85 bg-slate-900/88 hover:bg-slate-800 text-slate-200 hover:text-amber-400 flex items-center justify-center transition-colors shadow-lg cursor-pointer"
           >
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <circle cx="12" cy="12" r="3" />
@@ -270,228 +190,358 @@ export const GameHud: React.FC<GameHudProps> = ({
         </div>
       )}
 
-      {/* CLEAN PLAYING HUD: Bottom-Center Minimal Weapon / Ammo / Ultimate Bar */}
+      {/* CUSTOMIZABLE SAFE-AREA HUD STAGE (Matches HudLayoutEditor 1:1) */}
       {gameState === 'playing' && (
-        <div
-          className={`fixed bottom-2 sm:bottom-3 left-1/2 -translate-x-1/2 px-2 pointer-events-auto ${
-            showTouchControls
-              ? 'w-full max-w-[340px] sm:max-w-[290px] md:max-w-[350px] lg:max-w-[460px]'
-              : 'w-full max-w-[740px]'
-          }`}
-        >
+        <div className="fixed inset-2.5 sm:inset-4 pointer-events-none">
+          {/* 1. Life & Stamina Panel */}
           <div
-            className="rounded-xl border border-slate-700/80 shadow-xl px-2.5 py-1.5 sm:px-3 sm:py-2 flex items-center justify-between gap-2"
-            style={{ backgroundColor: 'rgba(9, 13, 22, 0.82)' }}
+            style={getHudElementStyle(hudLayout.elements.vitals)}
+            className="w-[164px] sm:w-[216px] pointer-events-none"
           >
-            {/* Weapon Switcher */}
-            <div className="flex items-center gap-1">
-              {(Object.keys(WEAPONS) as WeaponId[]).map((wid) => {
-                const w = WEAPONS[wid];
-                const active = weaponId === wid;
-                return (
-                  <button
-                    key={wid}
-                    type="button"
-                    tabIndex={-1}
-                    onClick={(e) => {
-                      e.currentTarget.blur();
-                      controlsRef.current?.switchWeapon(wid);
-                    }}
-                    className={`px-2 py-1 rounded-lg border text-left transition-colors cursor-pointer ${
-                      active
-                        ? 'bg-slate-800 border-amber-400 text-slate-50'
-                        : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    <div className="flex items-center gap-1">
-                      <span className="text-[10px] font-mono-tabular px-1 rounded bg-slate-950 text-amber-400">
-                        {w.keyBinding}
+            <div
+              className="px-2.5 py-2 sm:px-3 sm:py-2.5 rounded-xl border border-slate-700/75 shadow-lg space-y-1.5"
+              style={{ backgroundColor: 'rgba(9, 13, 22, 0.78)' }}
+            >
+              <div>
+                <div className="flex items-baseline justify-between gap-2 mb-1">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    LIFE
+                  </span>
+                  <div className="flex items-baseline gap-1 font-mono-tabular">
+                    <span className="text-base sm:text-lg font-bold text-slate-50 leading-none">
+                      {Math.round(telemetry.hp)}
+                    </span>
+                    <span className="text-[10px] text-slate-400">/{telemetry.maxHp}</span>
+                    {telemetry.shield > 0 && (
+                      <span className="text-[10px] font-bold text-amber-400">
+                        +{Math.round(telemetry.shield)}
                       </span>
-                      <span className="text-[11px] font-display font-bold uppercase whitespace-nowrap">
-                        {showTouchControls ? w.name.split(' ')[1].slice(0, 4) : w.name.split(' ')[1]}
-                      </span>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Live Ammo + Ultimate Trigger */}
-            <div className="flex items-center gap-2 shrink-0">
-              <div className="font-mono-tabular leading-none text-right">
-                <span className="text-base sm:text-lg font-bold text-slate-50">{telemetry.ammo}</span>
-                <span className="text-[11px] text-slate-400">/{telemetry.maxAmmo}</span>
+                    )}
+                  </div>
+                </div>
+                <div className="relative w-full h-2 rounded-xs bg-slate-900 overflow-hidden">
+                  <div
+                    className="absolute inset-y-0 left-0 bg-rose-500/70 transition-all duration-300"
+                    style={{ width: `${ghostHpPct}%` }}
+                  />
+                  <div
+                    className="absolute inset-y-0 left-0 bg-emerald-400 transition-all duration-75"
+                    style={{ width: `${hpPct}%` }}
+                  />
+                </div>
               </div>
 
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  controlsRef.current?.triggerUltimate();
-                }}
-                disabled={telemetry.ultimateCharge < 100 && !telemetry.ultimateActive}
-                className={`px-2.5 py-1.5 rounded-lg border font-display font-bold text-[11px] uppercase tracking-wider transition-colors whitespace-nowrap cursor-pointer ${
-                  telemetry.ultimateActive
-                    ? 'bg-sky-400 text-slate-950 border-sky-300'
-                    : telemetry.ultimateCharge >= 100
-                      ? 'bg-amber-500 text-slate-950 border-amber-300 hover:bg-amber-400'
-                      : 'bg-slate-900 text-slate-400 border-slate-800'
-                }`}
-              >
-                {showTouchControls ? 'ULT' : `[Q] ${charSpec.ultimateName.split(' ')[0]}`}{' '}
-                <span className="font-mono-tabular ml-0.5">
-                  {telemetry.ultimateActive ? 'ON' : `${telemetry.ultimateCharge}%`}
-                </span>
-              </button>
+              <div>
+                <div className="flex items-center justify-between text-[10px] mb-1">
+                  <span className="font-bold uppercase tracking-wider text-slate-400">
+                    STAMINA {telemetry.exhausted ? '· LOW' : ''}
+                  </span>
+                  <span className="font-mono-tabular font-semibold text-sky-300">
+                    {Math.round(telemetry.stamina)}
+                  </span>
+                </div>
+                <div className="relative w-full h-1.5 rounded-xs bg-slate-900 overflow-hidden">
+                  <div
+                    className="absolute inset-y-0 left-0 bg-amber-400/50 transition-all duration-300"
+                    style={{ width: `${ghostStamPct}%` }}
+                  />
+                  <div
+                    className={`absolute inset-y-0 left-0 transition-all duration-75 ${
+                      telemetry.exhausted ? 'bg-rose-500' : 'bg-sky-400'
+                    }`}
+                    style={{ width: `${stamPct}%` }}
+                  />
+                </div>
+              </div>
             </div>
           </div>
+
+          {/* 2. Points & Elims Panel */}
+          <div
+            style={getHudElementStyle(hudLayout.elements.score)}
+            className="pointer-events-none"
+          >
+            <div
+              className="px-2.5 py-1.5 sm:px-3.5 sm:py-2 rounded-xl border border-slate-700/75 flex items-center gap-3 shadow-lg"
+              style={{ backgroundColor: 'rgba(9, 13, 22, 0.78)' }}
+            >
+              <div>
+                <div className="text-[9px] font-bold uppercase tracking-wider text-slate-400">
+                  POINTS
+                </div>
+                <div className="text-sm sm:text-lg font-bold font-mono-tabular text-amber-400 leading-tight">
+                  {telemetry.score}
+                </div>
+              </div>
+              <div>
+                <div className="text-[9px] font-bold uppercase tracking-wider text-slate-400">
+                  ELIMS
+                </div>
+                <div className="text-sm sm:text-lg font-bold font-mono-tabular text-slate-100 leading-tight">
+                  {telemetry.eliminations}
+                  <span className="text-[10px] text-slate-400">/10</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* 3. Weapons, Ammo & Ultimate Bar */}
+          <div
+            style={getHudElementStyle(hudLayout.elements.weaponBar)}
+            className="pointer-events-auto"
+          >
+            <div
+              className="rounded-xl border border-slate-700/80 shadow-xl px-2.5 py-1.5 sm:px-3 sm:py-2 flex items-center justify-between gap-2 whitespace-nowrap"
+              style={{ backgroundColor: 'rgba(9, 13, 22, 0.82)' }}
+            >
+              <div className="flex items-center gap-1">
+                {(Object.keys(WEAPONS) as WeaponId[]).map((wid) => {
+                  const w = WEAPONS[wid];
+                  const active = weaponId === wid;
+                  return (
+                    <button
+                      key={wid}
+                      type="button"
+                      tabIndex={-1}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        controlsRef.current?.switchWeapon(wid);
+                      }}
+                      className={`px-2 py-1 rounded-lg border text-left transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-slate-800 border-amber-400 text-slate-50'
+                          : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1">
+                        <span className="text-[10px] font-mono-tabular px-1 rounded bg-slate-950 text-amber-400">
+                          {w.keyBinding}
+                        </span>
+                        <span className="text-[11px] font-display font-bold uppercase whitespace-nowrap">
+                          {showTouchControls ? w.name.split(' ')[1].slice(0, 4) : w.name.split(' ')[1]}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <div className="font-mono-tabular leading-none text-right">
+                  <span className="text-base sm:text-lg font-bold text-slate-50">{telemetry.ammo}</span>
+                  <span className="text-[11px] text-slate-400">/{telemetry.maxAmmo}</span>
+                </div>
+
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    controlsRef.current?.triggerUltimate();
+                  }}
+                  disabled={telemetry.ultimateCharge < 100 && !telemetry.ultimateActive}
+                  className={`px-2.5 py-1.5 rounded-lg border font-display font-bold text-[11px] uppercase tracking-wider transition-colors whitespace-nowrap cursor-pointer ${
+                    telemetry.ultimateActive
+                      ? 'bg-sky-400 text-slate-950 border-sky-300'
+                      : telemetry.ultimateCharge >= 100
+                        ? 'bg-amber-500 text-slate-950 border-amber-300 hover:bg-amber-400'
+                        : 'bg-slate-900 text-slate-400 border-slate-800'
+                  }`}
+                >
+                  {showTouchControls ? 'ULT' : `[Q] ${charSpec.ultimateName.split(' ')[0]}`}{' '}
+                  <span className="font-mono-tabular ml-0.5">
+                    {telemetry.ultimateActive ? 'ON' : `${telemetry.ultimateCharge}%`}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* 4. Customizable Touch Controls (Independent Draggable Positions, Sizes & Opacity) */}
+          {showTouchControls && (
+            <>
+              {/* MOVE Joystick */}
+              <div
+                style={getHudElementStyle(hudLayout.elements.moveStick)}
+                className="z-20 pointer-events-auto"
+              >
+                <VirtualJoystick
+                  label="MOVE"
+                  sublabel="WALK"
+                  accent="amber"
+                  size={108}
+                  knobSize={44}
+                  ariaLabel="Movement Joystick (Walk and Strafe)"
+                  testId="joystick-move"
+                  onChange={(x, y) => {
+                    controlsRef.current?.setTouchMove(x, y);
+                  }}
+                />
+              </div>
+
+              {/* LOOK Joystick */}
+              <div
+                style={getHudElementStyle(hudLayout.elements.lookStick)}
+                className="z-20 pointer-events-auto"
+              >
+                <VirtualJoystick
+                  label="LOOK"
+                  sublabel="AIM"
+                  accent="sky"
+                  size={108}
+                  knobSize={44}
+                  ariaLabel="Camera Look Joystick (Look Left, Right, Up, and Down)"
+                  testId="joystick-look"
+                  onChange={(x, y) => {
+                    controlsRef.current?.setTouchLook(x, y);
+                  }}
+                />
+              </div>
+
+              {/* FIRE Button */}
+              <div
+                style={getHudElementStyle(hudLayout.elements.fireBtn)}
+                className="z-20 pointer-events-auto touch-none"
+              >
+                <button
+                  type="button"
+                  aria-label="Fire Weapon"
+                  data-testid="btn-mobile-fire"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    e.currentTarget.setPointerCapture?.(e.pointerId);
+                    controlsRef.current?.triggerFire();
+                    controlsRef.current?.setFireHeld(true);
+                  }}
+                  onPointerUp={(e) => {
+                    e.stopPropagation();
+                    controlsRef.current?.setFireHeld(false);
+                  }}
+                  onPointerCancel={(e) => {
+                    e.stopPropagation();
+                    controlsRef.current?.setFireHeld(false);
+                  }}
+                  onLostPointerCapture={() => controlsRef.current?.setFireHeld(false)}
+                  onContextMenu={(e) => e.preventDefault()}
+                  className="w-[106px] h-12 rounded-xl bg-rose-600 active:bg-rose-500 border border-rose-400 text-sm font-display font-bold tracking-wider text-white uppercase shadow-xl touch-none select-none cursor-pointer"
+                >
+                  FIRE
+                </button>
+              </div>
+
+              {/* UP / Jump Boost Button */}
+              {hudLayout.elements.elevateUp.visible && (
+                <div
+                  style={getHudElementStyle(hudLayout.elements.elevateUp)}
+                  className="z-20 pointer-events-auto touch-none"
+                >
+                  <button
+                    type="button"
+                    aria-label="Move Up / Jump Boost"
+                    data-testid="btn-elevate-up"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      e.currentTarget.setPointerCapture?.(e.pointerId);
+                      controlsRef.current?.setTouchElevate(1);
+                    }}
+                    onPointerUp={(e) => {
+                      e.stopPropagation();
+                      controlsRef.current?.setTouchElevate(0);
+                    }}
+                    onPointerCancel={(e) => {
+                      e.stopPropagation();
+                      controlsRef.current?.setTouchElevate(0);
+                    }}
+                    onLostPointerCapture={() => controlsRef.current?.setTouchElevate(0)}
+                    onContextMenu={(e) => e.preventDefault()}
+                    className="w-12 h-11 rounded-xl bg-slate-900/90 active:bg-amber-500 active:text-slate-950 border border-amber-400/75 text-[11px] font-display font-bold text-amber-300 shadow-lg flex flex-col items-center justify-center leading-tight touch-none select-none cursor-pointer"
+                  >
+                    <span aria-hidden="true" className="text-[10px]">▲</span>
+                    <span>UP</span>
+                  </button>
+                </div>
+              )}
+
+              {/* DOWN / Crouch Button */}
+              {hudLayout.elements.elevateDown.visible && (
+                <div
+                  style={getHudElementStyle(hudLayout.elements.elevateDown)}
+                  className="z-20 pointer-events-auto touch-none"
+                >
+                  <button
+                    type="button"
+                    aria-label="Move Down / Crouch"
+                    data-testid="btn-elevate-down"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      e.currentTarget.setPointerCapture?.(e.pointerId);
+                      controlsRef.current?.setTouchElevate(-1);
+                    }}
+                    onPointerUp={(e) => {
+                      e.stopPropagation();
+                      controlsRef.current?.setTouchElevate(0);
+                    }}
+                    onPointerCancel={(e) => {
+                      e.stopPropagation();
+                      controlsRef.current?.setTouchElevate(0);
+                    }}
+                    onLostPointerCapture={() => controlsRef.current?.setTouchElevate(0)}
+                    onContextMenu={(e) => e.preventDefault()}
+                    className="w-12 h-11 rounded-xl bg-slate-900/90 active:bg-sky-400 active:text-slate-950 border border-slate-600 text-[11px] font-display font-bold text-slate-200 shadow-lg flex flex-col items-center justify-center leading-tight touch-none select-none cursor-pointer"
+                  >
+                    <span>DN</span>
+                    <span aria-hidden="true" className="text-[10px]">▼</span>
+                  </button>
+                </div>
+              )}
+
+              {/* DASH Button */}
+              {hudLayout.elements.dashBtn.visible && (
+                <div
+                  style={getHudElementStyle(hudLayout.elements.dashBtn)}
+                  className="z-20 pointer-events-auto touch-none"
+                >
+                  <button
+                    type="button"
+                    aria-label="Tactical Dash"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      controlsRef.current?.triggerDash();
+                    }}
+                    onContextMenu={(e) => e.preventDefault()}
+                    className="w-14 h-11 rounded-xl bg-slate-900/90 active:bg-sky-500 active:text-slate-950 border border-sky-400/75 text-[11px] font-display font-bold text-sky-300 shadow-lg touch-none select-none cursor-pointer"
+                  >
+                    DASH
+                  </button>
+                </div>
+              )}
+
+              {/* RELOAD Button */}
+              {hudLayout.elements.reloadBtn.visible && (
+                <div
+                  style={getHudElementStyle(hudLayout.elements.reloadBtn)}
+                  className="z-20 pointer-events-auto touch-none"
+                >
+                  <button
+                    type="button"
+                    aria-label="Reload Weapon"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      controlsRef.current?.triggerReload();
+                    }}
+                    onContextMenu={(e) => e.preventDefault()}
+                    className="w-12 h-11 rounded-xl bg-slate-900/90 active:bg-slate-700 border border-slate-600 text-[11px] font-display font-bold text-slate-200 shadow-lg touch-none select-none cursor-pointer"
+                  >
+                    RLD
+                  </button>
+                </div>
+              )}
+            </>
+          )}
         </div>
       )}
 
-      {/* Dual-Joystick Mobile Touch Controls (Works in Portrait AND Android Landscape) */}
-      {gameState === 'playing' && showTouchControls && (
-        <>
-          {/* LEFT CLUSTER: Walk/Move Joystick + Vertical UP / DOWN Elevation Controls */}
-          <div className="fixed bottom-20 sm:bottom-3 left-3 sm:left-4 z-20 flex flex-col sm:flex-row items-start sm:items-end gap-2 pointer-events-none">
-            <VirtualJoystick
-              label="MOVE"
-              sublabel="WALK"
-              accent="amber"
-              size={108}
-              knobSize={44}
-              ariaLabel="Movement Joystick (Walk and Strafe)"
-              testId="joystick-move"
-              onChange={(x, y) => {
-                controlsRef.current?.setTouchMove(x, y);
-              }}
-            />
-
-            {/* Vertical Elevation / Jump-Boost UP & Crouch DOWN Pad */}
-            <div className="flex flex-row sm:flex-col gap-1.5 pointer-events-auto touch-none">
-              <button
-                type="button"
-                aria-label="Move Up / Jump Boost"
-                data-testid="btn-elevate-up"
-                onPointerDown={(e) => {
-                  e.stopPropagation();
-                  e.currentTarget.setPointerCapture?.(e.pointerId);
-                  controlsRef.current?.setTouchElevate(1);
-                }}
-                onPointerUp={(e) => {
-                  e.stopPropagation();
-                  controlsRef.current?.setTouchElevate(0);
-                }}
-                onPointerCancel={(e) => {
-                  e.stopPropagation();
-                  controlsRef.current?.setTouchElevate(0);
-                }}
-                onLostPointerCapture={() => controlsRef.current?.setTouchElevate(0)}
-                onContextMenu={(e) => e.preventDefault()}
-                className="w-12 h-11 rounded-xl bg-slate-900/90 active:bg-amber-500 active:text-slate-950 border border-amber-400/75 text-[11px] font-display font-bold text-amber-300 shadow-lg flex flex-col items-center justify-center leading-tight touch-none select-none cursor-pointer"
-              >
-                <span aria-hidden="true" className="text-[10px]">▲</span>
-                <span>UP</span>
-              </button>
-              <button
-                type="button"
-                aria-label="Move Down / Crouch"
-                data-testid="btn-elevate-down"
-                onPointerDown={(e) => {
-                  e.stopPropagation();
-                  e.currentTarget.setPointerCapture?.(e.pointerId);
-                  controlsRef.current?.setTouchElevate(-1);
-                }}
-                onPointerUp={(e) => {
-                  e.stopPropagation();
-                  controlsRef.current?.setTouchElevate(0);
-                }}
-                onPointerCancel={(e) => {
-                  e.stopPropagation();
-                  controlsRef.current?.setTouchElevate(0);
-                }}
-                onLostPointerCapture={() => controlsRef.current?.setTouchElevate(0)}
-                onContextMenu={(e) => e.preventDefault()}
-                className="w-12 h-11 rounded-xl bg-slate-900/90 active:bg-sky-400 active:text-slate-950 border border-slate-600 text-[11px] font-display font-bold text-slate-200 shadow-lg flex flex-col items-center justify-center leading-tight touch-none select-none cursor-pointer"
-              >
-                <span>DN</span>
-                <span aria-hidden="true" className="text-[10px]">▼</span>
-              </button>
-            </div>
-          </div>
-
-          {/* RIGHT CLUSTER: Combat Actions (FIRE, DASH, RLD) + 360° Look/Aim Joystick */}
-          <div className="fixed bottom-20 sm:bottom-3 right-3 sm:right-4 z-20 flex flex-col sm:flex-row items-end gap-2 pointer-events-none">
-            <div className="flex flex-col items-end gap-1.5 pointer-events-auto touch-none">
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  aria-label="Reload Weapon"
-                  onPointerDown={(e) => {
-                    e.stopPropagation();
-                    controlsRef.current?.triggerReload();
-                  }}
-                  onContextMenu={(e) => e.preventDefault()}
-                  className="w-12 h-10 rounded-xl bg-slate-900/90 active:bg-slate-700 border border-slate-600 text-[11px] font-display font-bold text-slate-200 shadow-lg touch-none select-none cursor-pointer"
-                >
-                  RLD
-                </button>
-                <button
-                  type="button"
-                  aria-label="Tactical Dash"
-                  onPointerDown={(e) => {
-                    e.stopPropagation();
-                    controlsRef.current?.triggerDash();
-                  }}
-                  onContextMenu={(e) => e.preventDefault()}
-                  className="w-13 h-10 rounded-xl bg-slate-900/90 active:bg-sky-500 active:text-slate-950 border border-sky-400/75 text-[11px] font-display font-bold text-sky-300 shadow-lg touch-none select-none cursor-pointer"
-                >
-                  DASH
-                </button>
-              </div>
-              <button
-                type="button"
-                aria-label="Fire Weapon"
-                data-testid="btn-mobile-fire"
-                onPointerDown={(e) => {
-                  e.stopPropagation();
-                  e.currentTarget.setPointerCapture?.(e.pointerId);
-                  controlsRef.current?.triggerFire();
-                  controlsRef.current?.setFireHeld(true);
-                }}
-                onPointerUp={(e) => {
-                  e.stopPropagation();
-                  controlsRef.current?.setFireHeld(false);
-                }}
-                onPointerCancel={(e) => {
-                  e.stopPropagation();
-                  controlsRef.current?.setFireHeld(false);
-                }}
-                onLostPointerCapture={() => controlsRef.current?.setFireHeld(false)}
-                onContextMenu={(e) => e.preventDefault()}
-                className="w-[106px] h-12 rounded-xl bg-rose-600 active:bg-rose-500 border border-rose-400 text-sm font-display font-bold tracking-wider text-white uppercase shadow-xl touch-none select-none cursor-pointer"
-              >
-                FIRE
-              </button>
-            </div>
-
-            <VirtualJoystick
-              label="LOOK"
-              sublabel="AIM"
-              accent="sky"
-              size={108}
-              knobSize={44}
-              ariaLabel="Camera Look Joystick (Look Left, Right, Up, and Down)"
-              testId="joystick-look"
-              onChange={(x, y) => {
-                controlsRef.current?.setTouchLook(x, y);
-              }}
-            />
-          </div>
-        </>
-      )}
-
-      {/* IN-GAME SETTINGS MODAL (Back, Leave Game, Restart, Modes, LAN Setup, Controls, Loadout) */}
+      {/* IN-GAME SETTINGS MODAL (Back, Leave Game, Restart, Modes, LAN Setup, Controls, Custom HUD, Loadout) */}
       <SettingsModal
         isOpen={gameState === 'paused'}
         inMatch={true}
@@ -515,6 +565,9 @@ export const GameHud: React.FC<GameHudProps> = ({
         setArPassthrough={setArPassthrough}
         showTouchControls={showTouchControls}
         setShowTouchControls={setShowTouchControls}
+        hudLayout={hudLayout}
+        setHudLayout={setHudLayout}
+        onOpenHudEditor={onOpenHudEditor}
         telemetry={telemetry}
         onReconnectLan={() => controlsRef.current?.reconnectLan()}
         onBack={onPauseToggle}

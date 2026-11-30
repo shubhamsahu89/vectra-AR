@@ -45314,7 +45314,7 @@ var _vec3A = new Vector3();
 var _vec3B = new Vector3();
 var _dummyObj = new Object3D();
 var _color = new Color();
-var ArenaCanvas = ({ gameState, playMode, roomCode, lanServerUrl, playerName, characterId, weaponId, skinId, maxHpSetting, staminaPreset, botCount, arPassthrough, onWeaponChange, onTelemetry, onGameOver, controlsRef }) => {
+var ArenaCanvas = ({ gameState, playMode, roomCode, lanServerUrl, playerName, characterId, weaponId, skinId, maxHpSetting, staminaPreset, botCount, arPassthrough, lookSensitivity = 1, onWeaponChange, onTelemetry, onGameOver, controlsRef }) => {
 	const canvasMountRef = (0, import_react.useRef)(null);
 	const videoRef = (0, import_react.useRef)(null);
 	const propsRef = (0, import_react.useRef)({
@@ -45330,6 +45330,7 @@ var ArenaCanvas = ({ gameState, playMode, roomCode, lanServerUrl, playerName, ch
 		staminaPreset,
 		botCount,
 		arPassthrough,
+		lookSensitivity,
 		onWeaponChange,
 		onTelemetry,
 		onGameOver
@@ -45348,6 +45349,7 @@ var ArenaCanvas = ({ gameState, playMode, roomCode, lanServerUrl, playerName, ch
 			staminaPreset,
 			botCount,
 			arPassthrough,
+			lookSensitivity,
 			onWeaponChange,
 			onTelemetry,
 			onGameOver
@@ -45365,6 +45367,7 @@ var ArenaCanvas = ({ gameState, playMode, roomCode, lanServerUrl, playerName, ch
 		staminaPreset,
 		botCount,
 		arPassthrough,
+		lookSensitivity,
 		onWeaponChange,
 		onTelemetry,
 		onGameOver
@@ -46535,8 +46538,9 @@ var ArenaCanvas = ({ gameState, playMode, roomCode, lanServerUrl, playerName, ch
 					}
 				}
 				if ((mouseDown || touchFireHeld) && fireCooldown <= 0) executeFire();
-				if (Math.abs(touchLookX) > .01) localPlayer.yaw -= touchLookX * 2.55 * simDt;
-				if (Math.abs(touchLookY) > .01) playerPitch = MathUtils.clamp(playerPitch + touchLookY * 1.95 * simDt, -1.05, 1.05);
+				const lookSens = propsRef.current.lookSensitivity || 1;
+				if (Math.abs(touchLookX) > .01) localPlayer.yaw -= touchLookX * 2.55 * lookSens * simDt;
+				if (Math.abs(touchLookY) > .01) playerPitch = MathUtils.clamp(playerPitch + touchLookY * 1.95 * lookSens * simDt, -1.05, 1.05);
 				if (keysPressed.has("ArrowLeft")) localPlayer.yaw += 2.2 * simDt;
 				if (keysPressed.has("ArrowRight")) localPlayer.yaw -= 2.2 * simDt;
 				if (keysPressed.has("KeyI") || keysPressed.has("PageUp")) playerPitch = MathUtils.clamp(playerPitch + 1.6 * simDt, -1.05, 1.05);
@@ -47235,8 +47239,473 @@ var AndroidApkModal = ({ isOpen, onClose, lanIps, roomCode }) => {
 		})
 	});
 };
+// src/game/hudLayout.ts
+var HUD_STORAGE_KEY = "vectra_custom_hud_v1";
+var HUD_ELEMENT_IDS = [
+	"vitals",
+	"score",
+	"weaponBar",
+	"moveStick",
+	"lookStick",
+	"fireBtn",
+	"elevateUp",
+	"elevateDown",
+	"dashBtn",
+	"reloadBtn"
+];
+var HUD_ELEMENT_META = {
+	vitals: {
+		id: "vitals",
+		label: "Life & Stamina",
+		shortDesc: "Health bar, shield, and stamina gauge",
+		touchOnly: false,
+		canHide: false
+	},
+	score: {
+		id: "score",
+		label: "Points & Elims",
+		shortDesc: "Live score and elimination counter",
+		touchOnly: false,
+		canHide: false
+	},
+	weaponBar: {
+		id: "weaponBar",
+		label: "Weapons & Ultimate",
+		shortDesc: "Weapon switcher, ammo counter, and ULT button",
+		touchOnly: false,
+		canHide: false
+	},
+	moveStick: {
+		id: "moveStick",
+		label: "Move Joystick",
+		shortDesc: "Walk and strafe analog thumbstick",
+		touchOnly: true,
+		canHide: false
+	},
+	lookStick: {
+		id: "lookStick",
+		label: "Look Joystick",
+		shortDesc: "360° aim and up/down camera stick",
+		touchOnly: true,
+		canHide: false
+	},
+	fireBtn: {
+		id: "fireBtn",
+		label: "Fire Button",
+		shortDesc: "Primary weapon fire trigger (tap or hold)",
+		touchOnly: true,
+		canHide: false
+	},
+	elevateUp: {
+		id: "elevateUp",
+		label: "Up / Jump Boost",
+		shortDesc: "Vertical jet-boost upward",
+		touchOnly: true,
+		canHide: true
+	},
+	elevateDown: {
+		id: "elevateDown",
+		label: "Down / Crouch",
+		shortDesc: "Lower stance or descend",
+		touchOnly: true,
+		canHide: true
+	},
+	dashBtn: {
+		id: "dashBtn",
+		label: "Dash Button",
+		shortDesc: "High-speed stamina tactical dash",
+		touchOnly: true,
+		canHide: true
+	},
+	reloadBtn: {
+		id: "reloadBtn",
+		label: "Reload Button",
+		shortDesc: "Manual magazine reload",
+		touchOnly: true,
+		canHide: true
+	}
+};
+var HUD_PRESET_INFO = {
+	default: {
+		name: "2-Thumb Standard",
+		subtitle: "Balanced left Move, right Look & Fire"
+	},
+	claw: {
+		name: "4-Finger Claw",
+		subtitle: "Top-left Fire, top-right Jump & Dash"
+	},
+	lefty: {
+		name: "Left-Handed",
+		subtitle: "Mirrored Move on right, Look & Fire on left"
+	},
+	compact: {
+		name: "Compact Clear View",
+		subtitle: "Smaller translucent controls for wide AR sight"
+	}
+};
+var PRESET_ELEMENTS = {
+	default: {
+		vitals: {
+			x: 0,
+			y: 0,
+			scale: 1,
+			opacity: .94,
+			visible: true
+		},
+		score: {
+			x: 84,
+			y: 0,
+			scale: 1,
+			opacity: .94,
+			visible: true
+		},
+		weaponBar: {
+			x: 50,
+			y: 100,
+			scale: .96,
+			opacity: .92,
+			visible: true
+		},
+		moveStick: {
+			x: 2,
+			y: 82,
+			scale: 1,
+			opacity: .9,
+			visible: true
+		},
+		elevateUp: {
+			x: 19,
+			y: 66,
+			scale: 1,
+			opacity: .9,
+			visible: true
+		},
+		elevateDown: {
+			x: 19,
+			y: 83,
+			scale: 1,
+			opacity: .9,
+			visible: true
+		},
+		lookStick: {
+			x: 98,
+			y: 82,
+			scale: 1,
+			opacity: .9,
+			visible: true
+		},
+		fireBtn: {
+			x: 80,
+			y: 83,
+			scale: 1.05,
+			opacity: .95,
+			visible: true
+		},
+		dashBtn: {
+			x: 83,
+			y: 66,
+			scale: .96,
+			opacity: .9,
+			visible: true
+		},
+		reloadBtn: {
+			x: 72,
+			y: 66,
+			scale: .96,
+			opacity: .9,
+			visible: true
+		}
+	},
+	claw: {
+		vitals: {
+			x: 34,
+			y: 0,
+			scale: .92,
+			opacity: .9,
+			visible: true
+		},
+		score: {
+			x: 68,
+			y: 0,
+			scale: .92,
+			opacity: .9,
+			visible: true
+		},
+		weaponBar: {
+			x: 50,
+			y: 100,
+			scale: .92,
+			opacity: .9,
+			visible: true
+		},
+		moveStick: {
+			x: 3,
+			y: 92,
+			scale: 1.06,
+			opacity: .9,
+			visible: true
+		},
+		lookStick: {
+			x: 97,
+			y: 92,
+			scale: 1.06,
+			opacity: .9,
+			visible: true
+		},
+		fireBtn: {
+			x: 3,
+			y: 20,
+			scale: 1.24,
+			opacity: .96,
+			visible: true
+		},
+		elevateUp: {
+			x: 97,
+			y: 20,
+			scale: 1.06,
+			opacity: .92,
+			visible: true
+		},
+		dashBtn: {
+			x: 86,
+			y: 20,
+			scale: 1.04,
+			opacity: .92,
+			visible: true
+		},
+		elevateDown: {
+			x: 97,
+			y: 38,
+			scale: .96,
+			opacity: .88,
+			visible: true
+		},
+		reloadBtn: {
+			x: 86,
+			y: 38,
+			scale: .96,
+			opacity: .88,
+			visible: true
+		}
+	},
+	lefty: {
+		vitals: {
+			x: 0,
+			y: 0,
+			scale: 1,
+			opacity: .94,
+			visible: true
+		},
+		score: {
+			x: 84,
+			y: 0,
+			scale: 1,
+			opacity: .94,
+			visible: true
+		},
+		weaponBar: {
+			x: 50,
+			y: 100,
+			scale: .96,
+			opacity: .92,
+			visible: true
+		},
+		lookStick: {
+			x: 2,
+			y: 82,
+			scale: 1,
+			opacity: .9,
+			visible: true
+		},
+		fireBtn: {
+			x: 20,
+			y: 83,
+			scale: 1.05,
+			opacity: .95,
+			visible: true
+		},
+		dashBtn: {
+			x: 17,
+			y: 66,
+			scale: .96,
+			opacity: .9,
+			visible: true
+		},
+		reloadBtn: {
+			x: 28,
+			y: 66,
+			scale: .96,
+			opacity: .9,
+			visible: true
+		},
+		moveStick: {
+			x: 98,
+			y: 82,
+			scale: 1,
+			opacity: .9,
+			visible: true
+		},
+		elevateUp: {
+			x: 81,
+			y: 66,
+			scale: 1,
+			opacity: .9,
+			visible: true
+		},
+		elevateDown: {
+			x: 81,
+			y: 83,
+			scale: 1,
+			opacity: .9,
+			visible: true
+		}
+	},
+	compact: {
+		vitals: {
+			x: 0,
+			y: 0,
+			scale: .88,
+			opacity: .84,
+			visible: true
+		},
+		score: {
+			x: 84,
+			y: 0,
+			scale: .88,
+			opacity: .84,
+			visible: true
+		},
+		weaponBar: {
+			x: 50,
+			y: 100,
+			scale: .86,
+			opacity: .82,
+			visible: true
+		},
+		moveStick: {
+			x: 1,
+			y: 92,
+			scale: .84,
+			opacity: .72,
+			visible: true
+		},
+		elevateUp: {
+			x: 16,
+			y: 78,
+			scale: .84,
+			opacity: .72,
+			visible: true
+		},
+		elevateDown: {
+			x: 16,
+			y: 94,
+			scale: .84,
+			opacity: .72,
+			visible: true
+		},
+		lookStick: {
+			x: 99,
+			y: 92,
+			scale: .84,
+			opacity: .72,
+			visible: true
+		},
+		fireBtn: {
+			x: 83,
+			y: 92,
+			scale: .9,
+			opacity: .8,
+			visible: true
+		},
+		dashBtn: {
+			x: 85,
+			y: 76,
+			scale: .84,
+			opacity: .72,
+			visible: true
+		},
+		reloadBtn: {
+			x: 75,
+			y: 76,
+			scale: .84,
+			opacity: .72,
+			visible: true
+		}
+	}
+};
+function clampNumber(v, min, max) {
+	if (!Number.isFinite(v)) return min;
+	return Math.max(min, Math.min(max, v));
+}
+function clampHudElement(id, cfg, fallback) {
+	const canHide = HUD_ELEMENT_META[id].canHide;
+	return {
+		x: Math.round(clampNumber(cfg?.x ?? fallback.x, 0, 100) * 10) / 10,
+		y: Math.round(clampNumber(cfg?.y ?? fallback.y, 0, 100) * 10) / 10,
+		scale: Math.round(clampNumber(cfg?.scale ?? fallback.scale, .65, 1.5) * 100) / 100,
+		opacity: Math.round(clampNumber(cfg?.opacity ?? fallback.opacity, .35, 1) * 100) / 100,
+		visible: canHide ? cfg?.visible ?? fallback.visible : true
+	};
+}
+function getPresetLayout(presetId, lookSensitivity = 1, snapToGrid = false) {
+	const source = PRESET_ELEMENTS[presetId] || PRESET_ELEMENTS.default;
+	const elements = {};
+	for (const id of HUD_ELEMENT_IDS) elements[id] = { ...source[id] };
+	return {
+		presetId,
+		lookSensitivity: Math.round(clampNumber(lookSensitivity, .5, 2) * 20) / 20,
+		snapToGrid,
+		elements
+	};
+}
+function loadHudLayout() {
+	const fallback = getPresetLayout("default");
+	if (typeof window === "undefined") return fallback;
+	try {
+		const raw = window.localStorage.getItem(HUD_STORAGE_KEY);
+		if (!raw) return fallback;
+		const parsed = JSON.parse(raw);
+		if (!parsed || typeof parsed !== "object") return fallback;
+		const elements = {};
+		for (const id of HUD_ELEMENT_IDS) elements[id] = clampHudElement(id, parsed.elements?.[id], fallback.elements[id]);
+		return {
+			presetId: [
+				"default",
+				"claw",
+				"lefty",
+				"compact",
+				"custom"
+			].includes(parsed.presetId) ? parsed.presetId : "custom",
+			lookSensitivity: Math.round(clampNumber(parsed.lookSensitivity ?? 1, .5, 2) * 20) / 20,
+			snapToGrid: Boolean(parsed.snapToGrid),
+			elements
+		};
+	} catch {
+		return fallback;
+	}
+}
+function saveHudLayout(layout) {
+	if (typeof window === "undefined") return;
+	try {
+		window.localStorage.setItem(HUD_STORAGE_KEY, JSON.stringify(layout));
+	} catch {}
+}
+/**
+* Computes edge-safe CSS positioning so widgets never clip off-screen
+* at any viewport aspect ratio (portrait phone, landscape phone, tablet, or desktop).
+*/
+function getHudElementStyle(cfg) {
+	return {
+		position: "absolute",
+		left: `${cfg.x}%`,
+		top: `${cfg.y}%`,
+		transform: `translate(${-cfg.x}%, ${-cfg.y}%) scale(${cfg.scale})`,
+		transformOrigin: `${cfg.x}% ${cfg.y}%`,
+		opacity: cfg.opacity
+	};
+}
 // src/components/SettingsModal.tsx
-var SettingsModal = ({ isOpen, inMatch, playMode, setPlayMode, roomCode, setRoomCode, lanServerUrl, setLanServerUrl, playerName, setPlayerName, skinId, setSkinId, maxHpSetting, setMaxHpSetting, staminaPreset, setStaminaPreset, botCount, setBotCount, arPassthrough, setArPassthrough, showTouchControls, setShowTouchControls, telemetry, onReconnectLan, onBack, onRestart, onLeaveGame, onOpenApkModal }) => {
+var SettingsModal = ({ isOpen, inMatch, playMode, setPlayMode, roomCode, setRoomCode, lanServerUrl, setLanServerUrl, playerName, setPlayerName, skinId, setSkinId, maxHpSetting, setMaxHpSetting, staminaPreset, setStaminaPreset, botCount, setBotCount, arPassthrough, setArPassthrough, showTouchControls, setShowTouchControls, hudLayout, setHudLayout, onOpenHudEditor, telemetry, onReconnectLan, onBack, onRestart, onLeaveGame, onOpenApkModal }) => {
 	const [activeTab, setActiveTab] = (0, import_react.useState)("modes");
 	const [muted, setMuted] = (0, import_react.useState)(soundFX.muted);
 	const [hostDraft, setHostDraft] = (0, import_react.useState)(lanServerUrl);
@@ -47504,6 +47973,63 @@ var SettingsModal = ({ isOpen, inMatch, playMode, setPlayMode, roomCode, setRoom
 					className: "space-y-2.5",
 					children: [
 						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "p-3 rounded-lg bg-slate-900 border border-amber-500/40 space-y-2.5",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex items-center justify-between gap-2",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+										className: "text-xs font-semibold text-slate-100",
+										children: "Custom HUD Controls"
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+										className: "text-[11px] text-slate-400",
+										children: "Drag, resize & adjust opacity of every joystick, button & bar"
+									})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+										type: "button",
+										"data-testid": "btn-edit-custom-hud",
+										onClick: onOpenHudEditor,
+										className: "px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-display font-bold text-xs uppercase tracking-wider whitespace-nowrap cursor-pointer",
+										children: "Customize HUD"
+									})]
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+									className: "grid grid-cols-2 sm:grid-cols-4 gap-1.5",
+									children: Object.keys(HUD_PRESET_INFO).map((pid) => {
+										const active = hudLayout.presetId === pid;
+										return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+											type: "button",
+											onClick: () => setHudLayout(getPresetLayout(pid, hudLayout.lookSensitivity, hudLayout.snapToGrid)),
+											className: `py-1.5 px-2 rounded-md border text-[11px] font-semibold truncate cursor-pointer ${active ? "bg-sky-500/20 border-sky-400 text-sky-300" : "bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700"}`,
+											children: [HUD_PRESET_INFO[pid].name.split(" ")[0], pid === "claw" ? " Claw" : pid === "default" ? " Std" : ""]
+										}, pid);
+									})
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex items-center justify-between gap-3 pt-1",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										className: "text-[11px] text-slate-300 whitespace-nowrap",
+										children: "Look Joystick Speed"
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+										className: "flex items-center gap-2 flex-1 max-w-[220px]",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+											type: "range",
+											min: .5,
+											max: 2,
+											step: .05,
+											value: hudLayout.lookSensitivity,
+											onChange: (e) => setHudLayout({
+												...hudLayout,
+												lookSensitivity: Number(e.target.value)
+											}),
+											className: "flex-1 accent-sky-400 cursor-pointer"
+										}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+											className: "font-mono-tabular text-xs font-semibold text-sky-300 w-9 text-right",
+											children: [hudLayout.lookSensitivity.toFixed(1), "x"]
+										})]
+									})]
+								})
+							]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 							className: "flex items-center justify-between p-3 rounded-lg bg-slate-900 border border-slate-800",
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 								className: "text-xs font-semibold text-slate-100",
@@ -47650,7 +48176,7 @@ var SettingsModal = ({ isOpen, inMatch, playMode, setPlayMode, roomCode, setRoom
 	});
 };
 // src/components/TitleScreen.tsx
-var TitleScreen = ({ playMode, setPlayMode, roomCode, setRoomCode, lanServerUrl, setLanServerUrl, playerName, setPlayerName, characterId, setCharacterId, weaponId, setWeaponId, skinId, setSkinId, maxHpSetting, setMaxHpSetting, staminaPreset, setStaminaPreset, botCount, setBotCount, arPassthrough, setArPassthrough, showTouchControls, setShowTouchControls, telemetry, onReconnectLan, onStartGame }) => {
+var TitleScreen = ({ playMode, setPlayMode, roomCode, setRoomCode, lanServerUrl, setLanServerUrl, playerName, setPlayerName, characterId, setCharacterId, weaponId, setWeaponId, skinId, setSkinId, maxHpSetting, setMaxHpSetting, staminaPreset, setStaminaPreset, botCount, setBotCount, arPassthrough, setArPassthrough, showTouchControls, setShowTouchControls, hudLayout, setHudLayout, onOpenHudEditor, telemetry, onReconnectLan, onStartGame }) => {
 	const [activeTab, setActiveTab] = (0, import_react.useState)("operative");
 	const [lanIps, setLanIps] = (0, import_react.useState)([]);
 	const [activeRooms, setActiveRooms] = (0, import_react.useState)([]);
@@ -48239,6 +48765,12 @@ var TitleScreen = ({ playMode, setPlayMode, roomCode, setRoomCode, lanServerUrl,
 				setArPassthrough,
 				showTouchControls,
 				setShowTouchControls,
+				hudLayout,
+				setHudLayout,
+				onOpenHudEditor: () => {
+					setSettingsOpen(false);
+					onOpenHudEditor();
+				},
 				telemetry,
 				onReconnectLan,
 				onBack: () => setSettingsOpen(false),
@@ -48395,7 +48927,7 @@ var VirtualJoystick = ({ label, sublabel, accent, size = 116, knobSize = 48, onC
 	});
 };
 // src/components/GameHud.tsx
-var GameHud = ({ gameState, playMode, setPlayMode, roomCode, setRoomCode, lanServerUrl, setLanServerUrl, playerName, setPlayerName, characterId, weaponId, skinId, setSkinId, maxHpSetting, setMaxHpSetting, staminaPreset, setStaminaPreset, botCount, setBotCount, arPassthrough, setArPassthrough, showTouchControls, setShowTouchControls, telemetry, runSummary, controlsRef, onPauseToggle, onRestart, onReturnTitle }) => {
+var GameHud = ({ gameState, playMode, setPlayMode, roomCode, setRoomCode, lanServerUrl, setLanServerUrl, playerName, setPlayerName, characterId, weaponId, skinId, setSkinId, maxHpSetting, setMaxHpSetting, staminaPreset, setStaminaPreset, botCount, setBotCount, arPassthrough, setArPassthrough, showTouchControls, setShowTouchControls, hudLayout, setHudLayout, onOpenHudEditor, telemetry, runSummary, controlsRef, onPauseToggle, onRestart, onReturnTitle }) => {
 	const [ghostHpPct, setGhostHpPct] = (0, import_react.useState)(100);
 	const [ghostStamPct, setGhostStamPct] = (0, import_react.useState)(100);
 	const hpPct = Math.max(0, Math.min(100, telemetry.hp / Math.max(1, telemetry.maxHp) * 100));
@@ -48493,84 +49025,8 @@ var GameHud = ({ gameState, playMode, setPlayMode, roomCode, setRoomCode, lanSer
 				})]
 			}),
 			gameState === "playing" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-				className: "fixed top-2.5 left-2.5 sm:top-4 sm:left-4 w-[164px] sm:w-[228px]",
-				children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "px-2.5 py-2 sm:px-3 sm:py-2.5 rounded-xl border border-slate-700/75 shadow-lg space-y-1.5",
-					style: { backgroundColor: "rgba(9, 13, 22, 0.78)" },
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "flex items-baseline justify-between gap-2 mb-1",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-							className: "text-[10px] font-bold uppercase tracking-wider text-slate-400",
-							children: "LIFE"
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "flex items-baseline gap-1 font-mono-tabular",
-							children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-									className: "text-base sm:text-lg font-bold text-slate-50 leading-none",
-									children: Math.round(telemetry.hp)
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-									className: "text-[10px] text-slate-400",
-									children: ["/", telemetry.maxHp]
-								}),
-								telemetry.shield > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-									className: "text-[10px] font-bold text-amber-400",
-									children: ["+", Math.round(telemetry.shield)]
-								})
-							]
-						})]
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "relative w-full h-2 rounded-xs bg-slate-900 overflow-hidden",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-							className: "absolute inset-y-0 left-0 bg-rose-500/70 transition-all duration-300",
-							style: { width: `${ghostHpPct}%` }
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-							className: "absolute inset-y-0 left-0 bg-emerald-400 transition-all duration-75",
-							style: { width: `${hpPct}%` }
-						})]
-					})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "flex items-center justify-between text-[10px] mb-1",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-							className: "font-bold uppercase tracking-wider text-slate-400",
-							children: ["STAMINA ", telemetry.exhausted ? "· LOW" : ""]
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-							className: "font-mono-tabular font-semibold text-sky-300",
-							children: Math.round(telemetry.stamina)
-						})]
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "relative w-full h-1.5 rounded-xs bg-slate-900 overflow-hidden",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-							className: "absolute inset-y-0 left-0 bg-amber-400/50 transition-all duration-300",
-							style: { width: `${ghostStamPct}%` }
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-							className: `absolute inset-y-0 left-0 transition-all duration-75 ${telemetry.exhausted ? "bg-rose-500" : "bg-sky-400"}`,
-							style: { width: `${stamPct}%` }
-						})]
-					})] })]
-				})
-			}),
-			gameState === "playing" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "fixed top-2.5 right-2.5 sm:top-4 sm:right-4 flex items-center gap-2",
-				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "px-2.5 py-1.5 sm:px-3.5 sm:py-2 rounded-xl border border-slate-700/75 flex items-center gap-3 shadow-lg",
-					style: { backgroundColor: "rgba(9, 13, 22, 0.78)" },
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-						className: "text-[9px] font-bold uppercase tracking-wider text-slate-400",
-						children: "POINTS"
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-						className: "text-sm sm:text-lg font-bold font-mono-tabular text-amber-400 leading-tight",
-						children: telemetry.score
-					})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-						className: "text-[9px] font-bold uppercase tracking-wider text-slate-400",
-						children: "ELIMS"
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "text-sm sm:text-lg font-bold font-mono-tabular text-slate-100 leading-tight",
-						children: [telemetry.eliminations, /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-							className: "text-[10px] text-slate-400",
-							children: "/10"
-						})]
-					})] })]
-				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+				className: "fixed top-2.5 right-2.5 sm:top-4 sm:right-4 z-30 pointer-events-auto",
+				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 					type: "button",
 					tabIndex: -1,
 					"aria-label": "Open Settings [P]",
@@ -48580,7 +49036,7 @@ var GameHud = ({ gameState, playMode, setPlayMode, roomCode, setRoomCode, lanSer
 						e.currentTarget.blur();
 						onPauseToggle();
 					},
-					className: "w-10 h-10 sm:w-11 sm:h-11 rounded-xl border border-slate-700/85 bg-slate-900/88 hover:bg-slate-800 text-slate-200 hover:text-amber-400 flex items-center justify-center transition-colors shadow-lg pointer-events-auto cursor-pointer",
+					className: "w-10 h-10 sm:w-11 sm:h-11 rounded-xl border border-slate-700/85 bg-slate-900/88 hover:bg-slate-800 text-slate-200 hover:text-amber-400 flex items-center justify-center transition-colors shadow-lg cursor-pointer",
 					children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("svg", {
 						width: "20",
 						height: "20",
@@ -48594,199 +49050,308 @@ var GameHud = ({ gameState, playMode, setPlayMode, roomCode, setRoomCode, lanSer
 							r: "3"
 						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("path", { d: "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" })]
 					})
-				})]
-			}),
-			gameState === "playing" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-				className: `fixed bottom-2 sm:bottom-3 left-1/2 -translate-x-1/2 px-2 pointer-events-auto ${showTouchControls ? "w-full max-w-[340px] sm:max-w-[290px] md:max-w-[350px] lg:max-w-[460px]" : "w-full max-w-[740px]"}`,
-				children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "rounded-xl border border-slate-700/80 shadow-xl px-2.5 py-1.5 sm:px-3 sm:py-2 flex items-center justify-between gap-2",
-					style: { backgroundColor: "rgba(9, 13, 22, 0.82)" },
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-						className: "flex items-center gap-1",
-						children: Object.keys(WEAPONS).map((wid) => {
-							const w = WEAPONS[wid];
-							return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-								type: "button",
-								tabIndex: -1,
-								onClick: (e) => {
-									e.currentTarget.blur();
-									controlsRef.current?.switchWeapon(wid);
-								},
-								className: `px-2 py-1 rounded-lg border text-left transition-colors cursor-pointer ${weaponId === wid ? "bg-slate-800 border-amber-400 text-slate-50" : "bg-slate-900/70 border-slate-800 text-slate-400 hover:text-slate-200"}`,
-								children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "flex items-center gap-1",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-										className: "text-[10px] font-mono-tabular px-1 rounded bg-slate-950 text-amber-400",
-										children: w.keyBinding
-									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-										className: "text-[11px] font-display font-bold uppercase whitespace-nowrap",
-										children: showTouchControls ? w.name.split(" ")[1].slice(0, 4) : w.name.split(" ")[1]
-									})]
-								})
-							}, wid);
-						})
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "flex items-center gap-2 shrink-0",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "font-mono-tabular leading-none text-right",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-								className: "text-base sm:text-lg font-bold text-slate-50",
-								children: telemetry.ammo
-							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-								className: "text-[11px] text-slate-400",
-								children: ["/", telemetry.maxAmmo]
-							})]
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-							type: "button",
-							tabIndex: -1,
-							onClick: (e) => {
-								e.currentTarget.blur();
-								controlsRef.current?.triggerUltimate();
-							},
-							disabled: telemetry.ultimateCharge < 100 && !telemetry.ultimateActive,
-							className: `px-2.5 py-1.5 rounded-lg border font-display font-bold text-[11px] uppercase tracking-wider transition-colors whitespace-nowrap cursor-pointer ${telemetry.ultimateActive ? "bg-sky-400 text-slate-950 border-sky-300" : telemetry.ultimateCharge >= 100 ? "bg-amber-500 text-slate-950 border-amber-300 hover:bg-amber-400" : "bg-slate-900 text-slate-400 border-slate-800"}`,
-							children: [
-								showTouchControls ? "ULT" : `[Q] ${charSpec.ultimateName.split(" ")[0]}`,
-								" ",
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-									className: "font-mono-tabular ml-0.5",
-									children: telemetry.ultimateActive ? "ON" : `${telemetry.ultimateCharge}%`
-								})
-							]
-						})]
-					})]
 				})
 			}),
-			gameState === "playing" && showTouchControls && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "fixed bottom-20 sm:bottom-3 left-3 sm:left-4 z-20 flex flex-col sm:flex-row items-start sm:items-end gap-2 pointer-events-none",
-				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(VirtualJoystick, {
-					label: "MOVE",
-					sublabel: "WALK",
-					accent: "amber",
-					size: 108,
-					knobSize: 44,
-					ariaLabel: "Movement Joystick (Walk and Strafe)",
-					testId: "joystick-move",
-					onChange: (x, y) => {
-						controlsRef.current?.setTouchMove(x, y);
-					}
-				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "flex flex-row sm:flex-col gap-1.5 pointer-events-auto touch-none",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-						type: "button",
-						"aria-label": "Move Up / Jump Boost",
-						"data-testid": "btn-elevate-up",
-						onPointerDown: (e) => {
-							e.stopPropagation();
-							e.currentTarget.setPointerCapture?.(e.pointerId);
-							controlsRef.current?.setTouchElevate(1);
-						},
-						onPointerUp: (e) => {
-							e.stopPropagation();
-							controlsRef.current?.setTouchElevate(0);
-						},
-						onPointerCancel: (e) => {
-							e.stopPropagation();
-							controlsRef.current?.setTouchElevate(0);
-						},
-						onLostPointerCapture: () => controlsRef.current?.setTouchElevate(0),
-						onContextMenu: (e) => e.preventDefault(),
-						className: "w-12 h-11 rounded-xl bg-slate-900/90 active:bg-amber-500 active:text-slate-950 border border-amber-400/75 text-[11px] font-display font-bold text-amber-300 shadow-lg flex flex-col items-center justify-center leading-tight touch-none select-none cursor-pointer",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-							"aria-hidden": "true",
-							className: "text-[10px]",
-							children: "▲"
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "UP" })]
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-						type: "button",
-						"aria-label": "Move Down / Crouch",
-						"data-testid": "btn-elevate-down",
-						onPointerDown: (e) => {
-							e.stopPropagation();
-							e.currentTarget.setPointerCapture?.(e.pointerId);
-							controlsRef.current?.setTouchElevate(-1);
-						},
-						onPointerUp: (e) => {
-							e.stopPropagation();
-							controlsRef.current?.setTouchElevate(0);
-						},
-						onPointerCancel: (e) => {
-							e.stopPropagation();
-							controlsRef.current?.setTouchElevate(0);
-						},
-						onLostPointerCapture: () => controlsRef.current?.setTouchElevate(0),
-						onContextMenu: (e) => e.preventDefault(),
-						className: "w-12 h-11 rounded-xl bg-slate-900/90 active:bg-sky-400 active:text-slate-950 border border-slate-600 text-[11px] font-display font-bold text-slate-200 shadow-lg flex flex-col items-center justify-center leading-tight touch-none select-none cursor-pointer",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "DN" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-							"aria-hidden": "true",
-							className: "text-[10px]",
-							children: "▼"
-						})]
-					})]
-				})]
-			}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "fixed bottom-20 sm:bottom-3 right-3 sm:right-4 z-20 flex flex-col sm:flex-row items-end gap-2 pointer-events-none",
-				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "flex flex-col items-end gap-1.5 pointer-events-auto touch-none",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "flex items-center gap-1.5",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-							type: "button",
-							"aria-label": "Reload Weapon",
-							onPointerDown: (e) => {
-								e.stopPropagation();
-								controlsRef.current?.triggerReload();
-							},
-							onContextMenu: (e) => e.preventDefault(),
-							className: "w-12 h-10 rounded-xl bg-slate-900/90 active:bg-slate-700 border border-slate-600 text-[11px] font-display font-bold text-slate-200 shadow-lg touch-none select-none cursor-pointer",
-							children: "RLD"
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-							type: "button",
-							"aria-label": "Tactical Dash",
-							onPointerDown: (e) => {
-								e.stopPropagation();
-								controlsRef.current?.triggerDash();
-							},
-							onContextMenu: (e) => e.preventDefault(),
-							className: "w-13 h-10 rounded-xl bg-slate-900/90 active:bg-sky-500 active:text-slate-950 border border-sky-400/75 text-[11px] font-display font-bold text-sky-300 shadow-lg touch-none select-none cursor-pointer",
-							children: "DASH"
-						})]
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-						type: "button",
-						"aria-label": "Fire Weapon",
-						"data-testid": "btn-mobile-fire",
-						onPointerDown: (e) => {
-							e.stopPropagation();
-							e.currentTarget.setPointerCapture?.(e.pointerId);
-							controlsRef.current?.triggerFire();
-							controlsRef.current?.setFireHeld(true);
-						},
-						onPointerUp: (e) => {
-							e.stopPropagation();
-							controlsRef.current?.setFireHeld(false);
-						},
-						onPointerCancel: (e) => {
-							e.stopPropagation();
-							controlsRef.current?.setFireHeld(false);
-						},
-						onLostPointerCapture: () => controlsRef.current?.setFireHeld(false),
-						onContextMenu: (e) => e.preventDefault(),
-						className: "w-[106px] h-12 rounded-xl bg-rose-600 active:bg-rose-500 border border-rose-400 text-sm font-display font-bold tracking-wider text-white uppercase shadow-xl touch-none select-none cursor-pointer",
-						children: "FIRE"
-					})]
-				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(VirtualJoystick, {
-					label: "LOOK",
-					sublabel: "AIM",
-					accent: "sky",
-					size: 108,
-					knobSize: 44,
-					ariaLabel: "Camera Look Joystick (Look Left, Right, Up, and Down)",
-					testId: "joystick-look",
-					onChange: (x, y) => {
-						controlsRef.current?.setTouchLook(x, y);
-					}
-				})]
-			})] }),
+			gameState === "playing" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "fixed inset-2.5 sm:inset-4 pointer-events-none",
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						style: getHudElementStyle(hudLayout.elements.vitals),
+						className: "w-[164px] sm:w-[216px] pointer-events-none",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "px-2.5 py-2 sm:px-3 sm:py-2.5 rounded-xl border border-slate-700/75 shadow-lg space-y-1.5",
+							style: { backgroundColor: "rgba(9, 13, 22, 0.78)" },
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-baseline justify-between gap-2 mb-1",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "text-[10px] font-bold uppercase tracking-wider text-slate-400",
+									children: "LIFE"
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex items-baseline gap-1 font-mono-tabular",
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+											className: "text-base sm:text-lg font-bold text-slate-50 leading-none",
+											children: Math.round(telemetry.hp)
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+											className: "text-[10px] text-slate-400",
+											children: ["/", telemetry.maxHp]
+										}),
+										telemetry.shield > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+											className: "text-[10px] font-bold text-amber-400",
+											children: ["+", Math.round(telemetry.shield)]
+										})
+									]
+								})]
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "relative w-full h-2 rounded-xs bg-slate-900 overflow-hidden",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+									className: "absolute inset-y-0 left-0 bg-rose-500/70 transition-all duration-300",
+									style: { width: `${ghostHpPct}%` }
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+									className: "absolute inset-y-0 left-0 bg-emerald-400 transition-all duration-75",
+									style: { width: `${hpPct}%` }
+								})]
+							})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center justify-between text-[10px] mb-1",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+									className: "font-bold uppercase tracking-wider text-slate-400",
+									children: ["STAMINA ", telemetry.exhausted ? "· LOW" : ""]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "font-mono-tabular font-semibold text-sky-300",
+									children: Math.round(telemetry.stamina)
+								})]
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "relative w-full h-1.5 rounded-xs bg-slate-900 overflow-hidden",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+									className: "absolute inset-y-0 left-0 bg-amber-400/50 transition-all duration-300",
+									style: { width: `${ghostStamPct}%` }
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+									className: `absolute inset-y-0 left-0 transition-all duration-75 ${telemetry.exhausted ? "bg-rose-500" : "bg-sky-400"}`,
+									style: { width: `${stamPct}%` }
+								})]
+							})] })]
+						})
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						style: getHudElementStyle(hudLayout.elements.score),
+						className: "pointer-events-none",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "px-2.5 py-1.5 sm:px-3.5 sm:py-2 rounded-xl border border-slate-700/75 flex items-center gap-3 shadow-lg",
+							style: { backgroundColor: "rgba(9, 13, 22, 0.78)" },
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "text-[9px] font-bold uppercase tracking-wider text-slate-400",
+								children: "POINTS"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "text-sm sm:text-lg font-bold font-mono-tabular text-amber-400 leading-tight",
+								children: telemetry.score
+							})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "text-[9px] font-bold uppercase tracking-wider text-slate-400",
+								children: "ELIMS"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "text-sm sm:text-lg font-bold font-mono-tabular text-slate-100 leading-tight",
+								children: [telemetry.eliminations, /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "text-[10px] text-slate-400",
+									children: "/10"
+								})]
+							})] })]
+						})
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						style: getHudElementStyle(hudLayout.elements.weaponBar),
+						className: "pointer-events-auto",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "rounded-xl border border-slate-700/80 shadow-xl px-2.5 py-1.5 sm:px-3 sm:py-2 flex items-center justify-between gap-2 whitespace-nowrap",
+							style: { backgroundColor: "rgba(9, 13, 22, 0.82)" },
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "flex items-center gap-1",
+								children: Object.keys(WEAPONS).map((wid) => {
+									const w = WEAPONS[wid];
+									return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+										type: "button",
+										tabIndex: -1,
+										onClick: (e) => {
+											e.currentTarget.blur();
+											controlsRef.current?.switchWeapon(wid);
+										},
+										className: `px-2 py-1 rounded-lg border text-left transition-colors cursor-pointer ${weaponId === wid ? "bg-slate-800 border-amber-400 text-slate-50" : "bg-slate-900/70 border-slate-800 text-slate-400 hover:text-slate-200"}`,
+										children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex items-center gap-1",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+												className: "text-[10px] font-mono-tabular px-1 rounded bg-slate-950 text-amber-400",
+												children: w.keyBinding
+											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+												className: "text-[11px] font-display font-bold uppercase whitespace-nowrap",
+												children: showTouchControls ? w.name.split(" ")[1].slice(0, 4) : w.name.split(" ")[1]
+											})]
+										})
+									}, wid);
+								})
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center gap-2 shrink-0",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "font-mono-tabular leading-none text-right",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										className: "text-base sm:text-lg font-bold text-slate-50",
+										children: telemetry.ammo
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+										className: "text-[11px] text-slate-400",
+										children: ["/", telemetry.maxAmmo]
+									})]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+									type: "button",
+									tabIndex: -1,
+									onClick: (e) => {
+										e.currentTarget.blur();
+										controlsRef.current?.triggerUltimate();
+									},
+									disabled: telemetry.ultimateCharge < 100 && !telemetry.ultimateActive,
+									className: `px-2.5 py-1.5 rounded-lg border font-display font-bold text-[11px] uppercase tracking-wider transition-colors whitespace-nowrap cursor-pointer ${telemetry.ultimateActive ? "bg-sky-400 text-slate-950 border-sky-300" : telemetry.ultimateCharge >= 100 ? "bg-amber-500 text-slate-950 border-amber-300 hover:bg-amber-400" : "bg-slate-900 text-slate-400 border-slate-800"}`,
+									children: [
+										showTouchControls ? "ULT" : `[Q] ${charSpec.ultimateName.split(" ")[0]}`,
+										" ",
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+											className: "font-mono-tabular ml-0.5",
+											children: telemetry.ultimateActive ? "ON" : `${telemetry.ultimateCharge}%`
+										})
+									]
+								})]
+							})]
+						})
+					}),
+					showTouchControls && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							style: getHudElementStyle(hudLayout.elements.moveStick),
+							className: "z-20 pointer-events-auto",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(VirtualJoystick, {
+								label: "MOVE",
+								sublabel: "WALK",
+								accent: "amber",
+								size: 108,
+								knobSize: 44,
+								ariaLabel: "Movement Joystick (Walk and Strafe)",
+								testId: "joystick-move",
+								onChange: (x, y) => {
+									controlsRef.current?.setTouchMove(x, y);
+								}
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							style: getHudElementStyle(hudLayout.elements.lookStick),
+							className: "z-20 pointer-events-auto",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(VirtualJoystick, {
+								label: "LOOK",
+								sublabel: "AIM",
+								accent: "sky",
+								size: 108,
+								knobSize: 44,
+								ariaLabel: "Camera Look Joystick (Look Left, Right, Up, and Down)",
+								testId: "joystick-look",
+								onChange: (x, y) => {
+									controlsRef.current?.setTouchLook(x, y);
+								}
+							})
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							style: getHudElementStyle(hudLayout.elements.fireBtn),
+							className: "z-20 pointer-events-auto touch-none",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								"aria-label": "Fire Weapon",
+								"data-testid": "btn-mobile-fire",
+								onPointerDown: (e) => {
+									e.stopPropagation();
+									e.currentTarget.setPointerCapture?.(e.pointerId);
+									controlsRef.current?.triggerFire();
+									controlsRef.current?.setFireHeld(true);
+								},
+								onPointerUp: (e) => {
+									e.stopPropagation();
+									controlsRef.current?.setFireHeld(false);
+								},
+								onPointerCancel: (e) => {
+									e.stopPropagation();
+									controlsRef.current?.setFireHeld(false);
+								},
+								onLostPointerCapture: () => controlsRef.current?.setFireHeld(false),
+								onContextMenu: (e) => e.preventDefault(),
+								className: "w-[106px] h-12 rounded-xl bg-rose-600 active:bg-rose-500 border border-rose-400 text-sm font-display font-bold tracking-wider text-white uppercase shadow-xl touch-none select-none cursor-pointer",
+								children: "FIRE"
+							})
+						}),
+						hudLayout.elements.elevateUp.visible && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							style: getHudElementStyle(hudLayout.elements.elevateUp),
+							className: "z-20 pointer-events-auto touch-none",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								"aria-label": "Move Up / Jump Boost",
+								"data-testid": "btn-elevate-up",
+								onPointerDown: (e) => {
+									e.stopPropagation();
+									e.currentTarget.setPointerCapture?.(e.pointerId);
+									controlsRef.current?.setTouchElevate(1);
+								},
+								onPointerUp: (e) => {
+									e.stopPropagation();
+									controlsRef.current?.setTouchElevate(0);
+								},
+								onPointerCancel: (e) => {
+									e.stopPropagation();
+									controlsRef.current?.setTouchElevate(0);
+								},
+								onLostPointerCapture: () => controlsRef.current?.setTouchElevate(0),
+								onContextMenu: (e) => e.preventDefault(),
+								className: "w-12 h-11 rounded-xl bg-slate-900/90 active:bg-amber-500 active:text-slate-950 border border-amber-400/75 text-[11px] font-display font-bold text-amber-300 shadow-lg flex flex-col items-center justify-center leading-tight touch-none select-none cursor-pointer",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									"aria-hidden": "true",
+									className: "text-[10px]",
+									children: "▲"
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "UP" })]
+							})
+						}),
+						hudLayout.elements.elevateDown.visible && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							style: getHudElementStyle(hudLayout.elements.elevateDown),
+							className: "z-20 pointer-events-auto touch-none",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								"aria-label": "Move Down / Crouch",
+								"data-testid": "btn-elevate-down",
+								onPointerDown: (e) => {
+									e.stopPropagation();
+									e.currentTarget.setPointerCapture?.(e.pointerId);
+									controlsRef.current?.setTouchElevate(-1);
+								},
+								onPointerUp: (e) => {
+									e.stopPropagation();
+									controlsRef.current?.setTouchElevate(0);
+								},
+								onPointerCancel: (e) => {
+									e.stopPropagation();
+									controlsRef.current?.setTouchElevate(0);
+								},
+								onLostPointerCapture: () => controlsRef.current?.setTouchElevate(0),
+								onContextMenu: (e) => e.preventDefault(),
+								className: "w-12 h-11 rounded-xl bg-slate-900/90 active:bg-sky-400 active:text-slate-950 border border-slate-600 text-[11px] font-display font-bold text-slate-200 shadow-lg flex flex-col items-center justify-center leading-tight touch-none select-none cursor-pointer",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "DN" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									"aria-hidden": "true",
+									className: "text-[10px]",
+									children: "▼"
+								})]
+							})
+						}),
+						hudLayout.elements.dashBtn.visible && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							style: getHudElementStyle(hudLayout.elements.dashBtn),
+							className: "z-20 pointer-events-auto touch-none",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								"aria-label": "Tactical Dash",
+								onPointerDown: (e) => {
+									e.stopPropagation();
+									controlsRef.current?.triggerDash();
+								},
+								onContextMenu: (e) => e.preventDefault(),
+								className: "w-14 h-11 rounded-xl bg-slate-900/90 active:bg-sky-500 active:text-slate-950 border border-sky-400/75 text-[11px] font-display font-bold text-sky-300 shadow-lg touch-none select-none cursor-pointer",
+								children: "DASH"
+							})
+						}),
+						hudLayout.elements.reloadBtn.visible && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							style: getHudElementStyle(hudLayout.elements.reloadBtn),
+							className: "z-20 pointer-events-auto touch-none",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								"aria-label": "Reload Weapon",
+								onPointerDown: (e) => {
+									e.stopPropagation();
+									controlsRef.current?.triggerReload();
+								},
+								onContextMenu: (e) => e.preventDefault(),
+								className: "w-12 h-11 rounded-xl bg-slate-900/90 active:bg-slate-700 border border-slate-600 text-[11px] font-display font-bold text-slate-200 shadow-lg touch-none select-none cursor-pointer",
+								children: "RLD"
+							})
+						})
+					] })
+				]
+			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(SettingsModal, {
 				isOpen: gameState === "paused",
 				inMatch: true,
@@ -48810,6 +49375,9 @@ var GameHud = ({ gameState, playMode, setPlayMode, roomCode, setRoomCode, lanSer
 				setArPassthrough,
 				showTouchControls,
 				setShowTouchControls,
+				hudLayout,
+				setHudLayout,
+				onOpenHudEditor,
 				telemetry,
 				onReconnectLan: () => controlsRef.current?.reconnectLan(),
 				onBack: onPauseToggle,
@@ -48897,6 +49465,533 @@ var GameHud = ({ gameState, playMode, setPlayMode, roomCode, setRoomCode, lanSer
 		]
 	});
 };
+// src/components/HudLayoutEditor.tsx
+var HudLayoutEditor = ({ isOpen, layout, onSave, onCancel }) => {
+	const [draft, setDraft] = (0, import_react.useState)(layout);
+	const [selectedId, setSelectedId] = (0, import_react.useState)("fireBtn");
+	const [dockPos, setDockPos] = (0, import_react.useState)("top");
+	const [draggingId, setDraggingId] = (0, import_react.useState)(null);
+	const stageRef = (0, import_react.useRef)(null);
+	const dragRef = (0, import_react.useRef)(null);
+	(0, import_react.useEffect)(() => {
+		if (isOpen) {
+			setDraft({
+				...layout,
+				elements: Object.fromEntries(HUD_ELEMENT_IDS.map((id) => [id, { ...layout.elements[id] }]))
+			});
+			setDraggingId(null);
+			dragRef.current = null;
+		}
+	}, [isOpen, layout]);
+	if (!isOpen) return null;
+	const selectedCfg = draft.elements[selectedId];
+	const selectedMeta = HUD_ELEMENT_META[selectedId];
+	const updateSelected = (patch) => {
+		setDraft((prev) => ({
+			...prev,
+			presetId: "custom",
+			elements: {
+				...prev.elements,
+				[selectedId]: {
+					...prev.elements[selectedId],
+					...patch
+				}
+			}
+		}));
+	};
+	const applyPreset = (presetId) => {
+		setDraft((prev) => getPresetLayout(presetId, prev.lookSensitivity, prev.snapToGrid));
+	};
+	const resetSelectedItem = () => {
+		const def = getPresetLayout("default").elements[selectedId];
+		updateSelected({ ...def });
+	};
+	const handleItemPointerDown = (id, e) => {
+		e.stopPropagation();
+		e.preventDefault();
+		setSelectedId(id);
+		const stage = stageRef.current;
+		if (!stage) return;
+		const stageRect = stage.getBoundingClientRect();
+		const elRect = e.currentTarget.getBoundingClientRect();
+		const cfg = draft.elements[id];
+		dragRef.current = {
+			id,
+			pointerId: e.pointerId,
+			startClientX: e.clientX,
+			startClientY: e.clientY,
+			startX: cfg.x,
+			startY: cfg.y,
+			availW: Math.max(40, stageRect.width - elRect.width),
+			availH: Math.max(40, stageRect.height - elRect.height)
+		};
+		setDraggingId(id);
+		try {
+			e.currentTarget.setPointerCapture(e.pointerId);
+		} catch {}
+	};
+	const handleItemPointerMove = (e) => {
+		const active = dragRef.current;
+		if (!active || active.pointerId !== e.pointerId) return;
+		e.stopPropagation();
+		e.preventDefault();
+		const dxPx = e.clientX - active.startClientX;
+		const dyPx = e.clientY - active.startClientY;
+		let nextX = clampNumber(active.startX + dxPx / active.availW * 100, 0, 100);
+		let nextY = clampNumber(active.startY + dyPx / active.availH * 100, 0, 100);
+		if (draft.snapToGrid) {
+			nextX = Math.round(nextX / 2) * 2;
+			nextY = Math.round(nextY / 2) * 2;
+		} else {
+			nextX = Math.round(nextX * 10) / 10;
+			nextY = Math.round(nextY * 10) / 10;
+		}
+		setDraft((prev) => ({
+			...prev,
+			presetId: "custom",
+			elements: {
+				...prev.elements,
+				[active.id]: {
+					...prev.elements[active.id],
+					x: nextX,
+					y: nextY
+				}
+			}
+		}));
+	};
+	const handleItemPointerEnd = (e) => {
+		const active = dragRef.current;
+		if (!active || active.pointerId !== e.pointerId) return;
+		e.stopPropagation();
+		try {
+			if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+		} catch {}
+		dragRef.current = null;
+		setDraggingId(null);
+	};
+	const renderElementPreview = (id) => {
+		switch (id) {
+			case "vitals": return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "w-[164px] sm:w-[210px] px-2.5 py-2 rounded-xl border border-slate-700/80 shadow-lg space-y-1.5",
+				style: { backgroundColor: "rgba(9, 13, 22, 0.82)" },
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-baseline justify-between text-[10px]",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "font-bold uppercase tracking-wider text-slate-400",
+							children: "LIFE"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "font-mono-tabular font-bold text-slate-100 text-sm",
+							children: "150/150"
+						})]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "w-full h-2 rounded-xs bg-slate-900 overflow-hidden",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "h-full w-4/5 bg-emerald-400" })
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center justify-between text-[10px]",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "font-bold uppercase tracking-wider text-slate-400",
+							children: "STAMINA"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "font-mono-tabular text-sky-300",
+							children: "100"
+						})]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "w-full h-1.5 rounded-xs bg-slate-900 overflow-hidden",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "h-full w-3/4 bg-sky-400" })
+					})
+				]
+			});
+			case "score": return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "px-3 py-1.5 rounded-xl border border-slate-700/80 flex items-center gap-3 shadow-lg",
+				style: { backgroundColor: "rgba(9, 13, 22, 0.82)" },
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "text-[9px] font-bold uppercase tracking-wider text-slate-400",
+					children: "POINTS"
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "text-sm sm:text-base font-bold font-mono-tabular text-amber-400 leading-tight",
+					children: "450"
+				})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "text-[9px] font-bold uppercase tracking-wider text-slate-400",
+					children: "ELIMS"
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "text-sm sm:text-base font-bold font-mono-tabular text-slate-100 leading-tight",
+					children: ["3", /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "text-[10px] text-slate-400",
+						children: "/10"
+					})]
+				})] })]
+			});
+			case "weaponBar": return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "rounded-xl border border-slate-700/80 shadow-xl px-2.5 py-1.5 flex items-center gap-2 whitespace-nowrap",
+				style: { backgroundColor: "rgba(9, 13, 22, 0.86)" },
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "flex items-center gap-1",
+						children: [
+							"1 CARB",
+							"2 SCAT",
+							"3 RAIL"
+						].map((label, idx) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: `px-2 py-1 rounded-lg border text-[10px] font-display font-bold ${idx === 0 ? "bg-slate-800 border-amber-400 text-slate-50" : "bg-slate-900 border-slate-800 text-slate-400"}`,
+							children: label
+						}, label))
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "font-mono-tabular text-sm font-bold text-slate-100",
+						children: "28/28"
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "px-2 py-1 rounded-lg bg-amber-500 text-slate-950 font-display font-bold text-[10px]",
+						children: "ULT 100%"
+					})
+				]
+			});
+			case "moveStick": return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "relative w-[108px] h-[108px] rounded-full border-2 border-amber-400/80 flex items-center justify-center shadow-2xl",
+				style: { backgroundColor: "rgba(9, 13, 22, 0.78)" },
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "w-[60px] h-[60px] rounded-full border border-slate-600/50" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "absolute w-[44px] h-[44px] rounded-full bg-amber-500/90 border-2 border-amber-200 text-slate-950 flex flex-col items-center justify-center",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "text-[10px] font-display font-bold leading-none",
+						children: "MOVE"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "text-[8px] font-mono-tabular font-bold leading-none mt-0.5",
+						children: "WALK"
+					})]
+				})]
+			});
+			case "lookStick": return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "relative w-[108px] h-[108px] rounded-full border-2 border-sky-400/80 flex items-center justify-center shadow-2xl",
+				style: { backgroundColor: "rgba(9, 13, 22, 0.78)" },
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "w-[60px] h-[60px] rounded-full border border-slate-600/50" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "absolute w-[44px] h-[44px] rounded-full bg-sky-400/90 border-2 border-sky-100 text-slate-950 flex flex-col items-center justify-center",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "text-[10px] font-display font-bold leading-none",
+						children: "LOOK"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "text-[8px] font-mono-tabular font-bold leading-none mt-0.5",
+						children: "AIM"
+					})]
+				})]
+			});
+			case "fireBtn": return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+				className: "w-[106px] h-12 rounded-xl bg-rose-600 border border-rose-400 text-sm font-display font-bold tracking-wider text-white uppercase shadow-xl flex items-center justify-center",
+				children: "FIRE"
+			});
+			case "elevateUp": return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "w-12 h-11 rounded-xl bg-slate-900/92 border border-amber-400/80 text-[11px] font-display font-bold text-amber-300 shadow-lg flex flex-col items-center justify-center leading-tight",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+					className: "text-[10px]",
+					children: "▲"
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "UP" })]
+			});
+			case "elevateDown": return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "w-12 h-11 rounded-xl bg-slate-900/92 border border-slate-500 text-[11px] font-display font-bold text-slate-200 shadow-lg flex flex-col items-center justify-center leading-tight",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "DN" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+					className: "text-[10px]",
+					children: "▼"
+				})]
+			});
+			case "dashBtn": return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+				className: "w-14 h-11 rounded-xl bg-slate-900/92 border border-sky-400/80 text-[11px] font-display font-bold text-sky-300 shadow-lg flex items-center justify-center",
+				children: "DASH"
+			});
+			case "reloadBtn": return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+				className: "w-12 h-11 rounded-xl bg-slate-900/92 border border-slate-500 text-[11px] font-display font-bold text-slate-200 shadow-lg flex items-center justify-center",
+				children: "RLD"
+			});
+		}
+	};
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+		role: "dialog",
+		"aria-modal": "true",
+		"aria-label": "Custom HUD Controls Layout Editor",
+		className: "fixed inset-0 z-50 select-none overflow-hidden pointer-events-auto",
+		style: {
+			backgroundColor: "rgba(2, 6, 23, 0.72)",
+			backgroundImage: draft.snapToGrid ? "linear-gradient(to right, rgba(56, 189, 248, 0.14) 1px, transparent 1px), linear-gradient(to bottom, rgba(56, 189, 248, 0.14) 1px, transparent 1px)" : "linear-gradient(to right, rgba(148, 163, 184, 0.08) 1px, transparent 1px), linear-gradient(to bottom, rgba(148, 163, 184, 0.08) 1px, transparent 1px)",
+			backgroundSize: "36px 36px"
+		},
+		children: [
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+				className: "fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none opacity-45",
+				"aria-hidden": "true",
+				children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("svg", {
+					width: "56",
+					height: "56",
+					viewBox: "0 0 68 68",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("circle", {
+							cx: "34",
+							cy: "34",
+							r: "22",
+							fill: "none",
+							stroke: "#38bdf8",
+							strokeWidth: "1.5",
+							strokeDasharray: "4 4"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", {
+							x1: "34",
+							y1: "8",
+							x2: "34",
+							y2: "16",
+							stroke: "#f8fafc",
+							strokeWidth: "1.5"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", {
+							x1: "34",
+							y1: "52",
+							x2: "34",
+							y2: "60",
+							stroke: "#f8fafc",
+							strokeWidth: "1.5"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", {
+							x1: "8",
+							y1: "34",
+							x2: "16",
+							y2: "34",
+							stroke: "#f8fafc",
+							strokeWidth: "1.5"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("line", {
+							x1: "52",
+							y1: "34",
+							x2: "60",
+							y2: "34",
+							stroke: "#f8fafc",
+							strokeWidth: "1.5"
+						})
+					]
+				})
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+				className: "fixed top-2.5 right-2.5 sm:top-4 sm:right-4 z-10 pointer-events-none opacity-60",
+				children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "w-10 h-10 sm:w-11 sm:h-11 rounded-xl border border-dashed border-slate-500 bg-slate-900/70 flex flex-col items-center justify-center text-slate-400",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "text-xs leading-none",
+						children: "⚙"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "text-[7px] font-mono-tabular uppercase mt-0.5",
+						children: "LOCK"
+					})]
+				})
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+				ref: stageRef,
+				className: "fixed inset-2.5 sm:inset-4 z-20",
+				children: HUD_ELEMENT_IDS.map((id) => {
+					const cfg = draft.elements[id];
+					const isSelected = selectedId === id;
+					const isDragging = draggingId === id;
+					const style = getHudElementStyle({
+						...cfg,
+						opacity: cfg.visible ? cfg.opacity : .28
+					});
+					return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						"data-testid": `hud-edit-${id}`,
+						style: {
+							...style,
+							zIndex: isDragging ? 40 : isSelected ? 30 : 20
+						},
+						onPointerDown: (e) => handleItemPointerDown(id, e),
+						onPointerMove: handleItemPointerMove,
+						onPointerUp: handleItemPointerEnd,
+						onPointerCancel: handleItemPointerEnd,
+						onLostPointerCapture: handleItemPointerEnd,
+						onContextMenu: (e) => e.preventDefault(),
+						className: `touch-none cursor-grab active:cursor-grabbing rounded-xl transition-shadow ${isSelected ? "ring-2 ring-amber-400 shadow-[0_0_0_4px_rgba(245,158,11,0.18)]" : "ring-1 ring-slate-500/40 hover:ring-sky-400/70"} ${!cfg.visible ? "outline-dashed outline-1 outline-rose-400" : ""}`,
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "pointer-events-none",
+							children: renderElementPreview(id)
+						}), !cfg.visible && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "absolute inset-0 flex items-center justify-center pointer-events-none",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "px-1.5 py-0.5 rounded bg-slate-950/90 text-[9px] font-bold uppercase text-rose-300 border border-rose-500/50",
+								children: "Hidden"
+							})
+						})]
+					}, id);
+				})
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: `fixed left-1/2 -translate-x-1/2 z-50 w-[calc(100%-16px)] max-w-[660px] rounded-xl border border-slate-700/90 shadow-2xl p-2.5 sm:p-3 space-y-2 ${dockPos === "top" ? "top-2 sm:top-3" : "bottom-2 sm:bottom-3"}`,
+				style: { backgroundColor: "rgba(9, 13, 22, 0.95)" },
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex flex-wrap items-center justify-between gap-2",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center gap-2 min-w-0",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "font-display text-sm sm:text-base font-bold uppercase tracking-wider text-slate-50 whitespace-nowrap",
+								children: "Custom HUD"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "text-[11px] text-slate-400 hidden sm:inline truncate",
+								children: "Drag any button to reposition"
+							})]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center gap-1.5",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: () => setDockPos((p) => p === "top" ? "bottom" : "top"),
+									className: "px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-semibold text-slate-200 whitespace-nowrap cursor-pointer",
+									title: "Move toolbar to top or bottom",
+									children: dockPos === "top" ? "Bar ↓" : "Bar ↑"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+									type: "button",
+									onClick: () => setDraft((prev) => ({
+										...prev,
+										snapToGrid: !prev.snapToGrid
+									})),
+									className: `px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold whitespace-nowrap cursor-pointer ${draft.snapToGrid ? "bg-sky-500/20 border-sky-400 text-sky-300" : "bg-slate-900 border-slate-700 text-slate-300"}`,
+									children: ["Grid ", draft.snapToGrid ? "On" : "Off"]
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: () => applyPreset("default"),
+									className: "px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-semibold text-slate-300 whitespace-nowrap cursor-pointer",
+									children: "Reset"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: onCancel,
+									className: "px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-semibold text-slate-200 whitespace-nowrap cursor-pointer",
+									children: "Cancel"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									"data-testid": "btn-save-hud-layout",
+									onClick: () => onSave(draft),
+									className: "px-3.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-display font-bold text-xs uppercase tracking-wider whitespace-nowrap cursor-pointer",
+									children: "Save"
+								})
+							]
+						})]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-800/90",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "flex items-center gap-1 overflow-x-auto",
+							children: Object.keys(HUD_PRESET_INFO).map((pid) => {
+								const active = draft.presetId === pid;
+								return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+									type: "button",
+									onClick: () => applyPreset(pid),
+									className: `px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${active ? "bg-sky-400 text-slate-950" : "bg-slate-900 text-slate-300 hover:text-white border border-slate-800"}`,
+									children: [HUD_PRESET_INFO[pid].name.split(" ")[0], pid === "claw" ? " Claw" : pid === "default" ? " Std" : ""]
+								}, pid);
+							})
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
+							className: "flex items-center gap-2 text-[11px] text-slate-300 shrink-0",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "whitespace-nowrap",
+									children: "Look Speed"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+									type: "range",
+									min: .5,
+									max: 2,
+									step: .05,
+									value: draft.lookSensitivity,
+									onChange: (e) => setDraft((prev) => ({
+										...prev,
+										lookSensitivity: Number(e.target.value)
+									})),
+									className: "w-20 sm:w-24 accent-sky-400 cursor-pointer"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+									className: "font-mono-tabular text-sky-300 w-8 text-right",
+									children: [draft.lookSensitivity.toFixed(1), "x"]
+								})
+							]
+						})]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-800/90",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center gap-2 min-w-0",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "text-xs font-semibold text-amber-400 whitespace-nowrap",
+								children: selectedMeta.label
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+								className: "text-[10px] font-mono-tabular text-slate-400 hidden sm:inline",
+								children: [
+									"X ",
+									Math.round(selectedCfg.x),
+									"% · Y ",
+									Math.round(selectedCfg.y),
+									"%"
+								]
+							})]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex flex-wrap items-center gap-3",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
+									className: "flex items-center gap-1.5 text-[11px] text-slate-300",
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Size" }),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+											type: "range",
+											min: .65,
+											max: 1.5,
+											step: .05,
+											value: selectedCfg.scale,
+											onChange: (e) => updateSelected({ scale: Number(e.target.value) }),
+											className: "w-20 accent-amber-400 cursor-pointer"
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+											className: "font-mono-tabular text-amber-300 w-9 text-right",
+											children: [Math.round(selectedCfg.scale * 100), "%"]
+										})
+									]
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
+									className: "flex items-center gap-1.5 text-[11px] text-slate-300",
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Opacity" }),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+											type: "range",
+											min: .35,
+											max: 1,
+											step: .05,
+											value: selectedCfg.opacity,
+											onChange: (e) => updateSelected({ opacity: Number(e.target.value) }),
+											className: "w-20 accent-sky-400 cursor-pointer"
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+											className: "font-mono-tabular text-sky-300 w-9 text-right",
+											children: [Math.round(selectedCfg.opacity * 100), "%"]
+										})
+									]
+								}),
+								selectedMeta.canHide && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: () => updateSelected({ visible: !selectedCfg.visible }),
+									className: `px-2 py-1 rounded-md border text-[11px] font-semibold whitespace-nowrap cursor-pointer ${selectedCfg.visible ? "bg-slate-900 border-slate-700 text-slate-200" : "bg-rose-950/80 border-rose-500/60 text-rose-200"}`,
+									children: selectedCfg.visible ? "Hide" : "Show"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: resetSelectedItem,
+									className: "px-2 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300 whitespace-nowrap cursor-pointer",
+									children: "Reset Item"
+								})
+							]
+						})]
+					})
+				]
+			})
+		]
+	});
+};
 // src/App.tsx
 function App() {
 	const initialAutostart = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("autostart") === "1";
@@ -48922,6 +50017,8 @@ function App() {
 		if (typeof window === "undefined") return false;
 		return window.matchMedia("(pointer: coarse)").matches || navigator.maxTouchPoints > 0 || window.innerWidth < 1024;
 	});
+	const [hudLayout, setHudLayout] = (0, import_react.useState)(() => loadHudLayout());
+	const [hudEditorOpen, setHudEditorOpen] = (0, import_react.useState)(false);
 	const [runSummary, setRunSummary] = (0, import_react.useState)(null);
 	const [telemetry, setTelemetry] = (0, import_react.useState)({
 		hp: 150,
@@ -48955,6 +50052,9 @@ function App() {
 			window.localStorage.setItem("vectra_lan_server_url", lanServerUrl);
 		} catch {}
 	}, [lanServerUrl]);
+	(0, import_react.useEffect)(() => {
+		saveHudLayout(hudLayout);
+	}, [hudLayout]);
 	(0, import_react.useEffect)(() => {
 		document.body.dataset.state = gameState;
 		if (gameState !== "playing") document.exitPointerLock?.();
@@ -48992,8 +50092,22 @@ function App() {
 	const handleReconnectLan = (0, import_react.useCallback)(() => {
 		controlsRef.current?.reconnectLan();
 	}, []);
+	const handleOpenHudEditor = (0, import_react.useCallback)(() => {
+		setHudEditorOpen(true);
+	}, []);
+	const handleSaveHudLayout = (0, import_react.useCallback)((next) => {
+		setHudLayout(next);
+		setHudEditorOpen(false);
+	}, []);
 	(0, import_react.useEffect)(() => {
 		const onKeyDown = (e) => {
+			if (hudEditorOpen) {
+				if (e.code === "Escape") {
+					e.preventDefault();
+					setHudEditorOpen(false);
+				}
+				return;
+			}
 			const targetEl = e.target;
 			const tag = targetEl?.tagName;
 			if (tag === "INPUT" || tag === "TEXTAREA" || targetEl?.closest("[role=\"dialog\"]")) return;
@@ -49015,6 +50129,7 @@ function App() {
 		return () => window.removeEventListener("keydown", onKeyDown);
 	}, [
 		gameState,
+		hudEditorOpen,
 		startGame,
 		handlePauseToggle
 	]);
@@ -49034,12 +50149,13 @@ function App() {
 				staminaPreset,
 				botCount,
 				arPassthrough,
+				lookSensitivity: hudLayout.lookSensitivity,
 				onWeaponChange: setWeaponId,
 				onTelemetry: setTelemetry,
 				onGameOver: handleGameOver,
 				controlsRef
 			}),
-			gameState === "title" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TitleScreen, {
+			gameState === "title" && !hudEditorOpen && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TitleScreen, {
 				playMode,
 				setPlayMode,
 				roomCode,
@@ -49064,11 +50180,14 @@ function App() {
 				setArPassthrough,
 				showTouchControls,
 				setShowTouchControls,
+				hudLayout,
+				setHudLayout,
+				onOpenHudEditor: handleOpenHudEditor,
 				telemetry,
 				onReconnectLan: handleReconnectLan,
 				onStartGame: startGame
 			}),
-			gameState !== "title" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(GameHud, {
+			gameState !== "title" && !hudEditorOpen && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(GameHud, {
 				gameState,
 				playMode,
 				setPlayMode,
@@ -49092,12 +50211,21 @@ function App() {
 				setArPassthrough,
 				showTouchControls,
 				setShowTouchControls,
+				hudLayout,
+				setHudLayout,
+				onOpenHudEditor: handleOpenHudEditor,
 				telemetry,
 				runSummary,
 				controlsRef,
 				onPauseToggle: handlePauseToggle,
 				onRestart: handleRestart,
 				onReturnTitle: handleReturnTitle
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(HudLayoutEditor, {
+				isOpen: hudEditorOpen,
+				layout: hudLayout,
+				onSave: handleSaveHudLayout,
+				onCancel: () => setHudEditorOpen(false)
 			})
 		]
 	});

@@ -99,6 +99,7 @@ interface ArenaCanvasProps {
   staminaPreset: StaminaPresetId;
   botCount: number;
   arPassthrough: boolean;
+  lookSensitivity?: number;
   onWeaponChange: (w: WeaponId) => void;
   onTelemetry: (t: HudTelemetry) => void;
   onGameOver: (summary: RunSummary) => void;
@@ -124,6 +125,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
   staminaPreset,
   botCount,
   arPassthrough,
+  lookSensitivity = 1,
   onWeaponChange,
   onTelemetry,
   onGameOver,
@@ -145,6 +147,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
     staminaPreset,
     botCount,
     arPassthrough,
+    lookSensitivity,
     onWeaponChange,
     onTelemetry,
     onGameOver,
@@ -164,6 +167,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       staminaPreset,
       botCount,
       arPassthrough,
+      lookSensitivity,
       onWeaponChange,
       onTelemetry,
       onGameOver,
@@ -181,6 +185,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
     staminaPreset,
     botCount,
     arPassthrough,
+    lookSensitivity,
     onWeaponChange,
     onTelemetry,
     onGameOver,
@@ -1591,11 +1596,16 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         }
 
         // Camera Look Input: Right Virtual Joystick (360° Yaw + Up/Down Pitch) & Keyboard
+        const lookSens = propsRef.current.lookSensitivity || 1;
         if (Math.abs(touchLookX) > 0.01) {
-          localPlayer.yaw -= touchLookX * 2.55 * simDt;
+          localPlayer.yaw -= touchLookX * 2.55 * lookSens * simDt;
         }
         if (Math.abs(touchLookY) > 0.01) {
-          playerPitch = THREE.MathUtils.clamp(playerPitch + touchLookY * 1.95 * simDt, -1.05, 1.05);
+          playerPitch = THREE.MathUtils.clamp(
+            playerPitch + touchLookY * 1.95 * lookSens * simDt,
+            -1.05,
+            1.05
+          );
         }
         if (keysPressed.has('ArrowLeft')) localPlayer.yaw += 2.2 * simDt;
         if (keysPressed.has('ArrowRight')) localPlayer.yaw -= 2.2 * simDt;

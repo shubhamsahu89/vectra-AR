@@ -13,6 +13,7 @@ import { PlayMode, HudTelemetry } from './ArenaCanvas';
 import { AndroidApkModal } from './AndroidApkModal';
 import { SettingsModal } from './SettingsModal';
 import { ActiveLanRoom, probeLanServer, resolveLanTarget } from '../game/network';
+import { HudLayoutState } from '../game/hudLayout';
 
 interface TitleScreenProps {
   playMode: PlayMode;
@@ -39,6 +40,9 @@ interface TitleScreenProps {
   setArPassthrough: (v: boolean) => void;
   showTouchControls: boolean;
   setShowTouchControls: (v: boolean) => void;
+  hudLayout: HudLayoutState;
+  setHudLayout: (next: HudLayoutState) => void;
+  onOpenHudEditor: () => void;
   telemetry: HudTelemetry;
   onReconnectLan: () => void;
   onStartGame: () => void;
@@ -71,6 +75,9 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   setArPassthrough,
   showTouchControls,
   setShowTouchControls,
+  hudLayout,
+  setHudLayout,
+  onOpenHudEditor,
   telemetry,
   onReconnectLan,
   onStartGame,
@@ -665,6 +672,12 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
         setArPassthrough={setArPassthrough}
         showTouchControls={showTouchControls}
         setShowTouchControls={setShowTouchControls}
+        hudLayout={hudLayout}
+        setHudLayout={setHudLayout}
+        onOpenHudEditor={() => {
+          setSettingsOpen(false);
+          onOpenHudEditor();
+        }}
         telemetry={telemetry}
         onReconnectLan={onReconnectLan}
         onBack={() => setSettingsOpen(false)}
