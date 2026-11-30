@@ -341,9 +341,9 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
             <div className="space-y-3.5">
               <div>
                 <div className="text-xs font-semibold text-slate-300 mb-2">
-                  Primary Arena Weapon (Switch Live in Combat with Keys 1 · 2 · 3)
+                  Primary Arena Weapon (Switch Live in Combat with Keys 1 · 2 · 3 · 4)
                 </div>
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-2 gap-2">
                   {(Object.keys(WEAPONS) as WeaponId[]).map((wid) => {
                     const w = WEAPONS[wid];
                     const selected = weaponId === wid;
@@ -352,7 +352,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                         key={wid}
                         type="button"
                         onClick={() => setWeaponId(wid)}
-                        className={`text-left p-2.5 rounded-lg border transition-colors ${
+                        className={`text-left p-2.5 rounded-lg border transition-colors cursor-pointer ${
                           selected
                             ? 'bg-slate-800/90 border-amber-500 text-slate-50'
                             : 'bg-slate-900/60 border-slate-800 text-slate-300 hover:border-slate-700'
@@ -364,6 +364,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                         <div className="text-[11px] text-slate-400 mt-0.5 truncate">{w.roleClue}</div>
                         <div className="text-[11px] text-amber-400 font-mono-tabular mt-1">
                           DMG {w.damage * w.pellets} · Mag {w.magSize}
+                          {w.burnDps ? ` · Burn ${w.burnDps}/s` : ''}
                         </div>
                       </button>
                     );
@@ -644,7 +645,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
       {/* Bottom Safe Margin: Single Flat Inline Control Hints */}
       <div className="w-full text-center pointer-events-none hidden sm:block">
         <p className="inline-block px-4 py-1.5 rounded-md text-xs text-slate-300 hud-stroke-sm">
-          WASD / Left Stick Move · Shift Sprint · Space Dash · Tap / Left Click Fire · Q / E Ultimate · 1-3 Weapons · R Reload · P Pause
+          WASD / Left Stick Move · Drag Screen or Fire Button to Aim · Shift Sprint · Space Dash · Q / E Ultimate · 1-4 Weapons · R Reload · P Settings
         </p>
       </div>
 

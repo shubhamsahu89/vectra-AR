@@ -364,6 +364,14 @@ async function startServer() {
                 }
               }, 2500);
             }
+            const burnDps =
+              typeof msg.burnDps === 'number' && msg.burnDps > 0
+                ? Math.min(30, msg.burnDps)
+                : 0;
+            const burnDuration =
+              typeof msg.burnDuration === 'number' && msg.burnDuration > 0
+                ? Math.min(6, msg.burnDuration)
+                : 0;
             broadcastToRoom(currentRoom, {
               type: 'player:damaged',
               targetId: target.id,
@@ -371,6 +379,8 @@ async function startServer() {
               hp: target.hp,
               shield: target.shield,
               alive: target.alive,
+              burnDps,
+              burnDuration,
               attackerScore: attacker?.score,
               attackerElims: attacker?.eliminations,
             });

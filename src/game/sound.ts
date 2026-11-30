@@ -48,6 +48,42 @@ class SoundController {
       gain.connect(ctx.destination);
       osc.start(now);
       osc.stop(now + 0.19);
+    } else if (weaponId === 'flamethrower') {
+      // Filtered noise roar + low ember crackle
+      const sampleCount = Math.floor(ctx.sampleRate * 0.14);
+      const noiseBuf = ctx.createBuffer(1, sampleCount, ctx.sampleRate);
+      const data = noiseBuf.getChannelData(0);
+      for (let i = 0; i < sampleCount; i++) {
+        data[i] = (Math.random() * 2 - 1) * (1 - i / sampleCount);
+      }
+      const noise = ctx.createBufferSource();
+      noise.buffer = noiseBuf;
+
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(540 * pitchVar, now);
+      filter.frequency.exponentialRampToValueAtTime(240, now + 0.13);
+      filter.Q.value = 1.4;
+
+      gain.gain.setValueAtTime(0.18, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+
+      noise.connect(filter);
+      filter.connect(gain);
+      gain.connect(ctx.destination);
+      noise.start(now);
+      noise.stop(now + 0.145);
+
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(115 * pitchVar, now);
+      osc.frequency.exponentialRampToValueAtTime(68, now + 0.1);
+      const subGain = ctx.createGain();
+      subGain.gain.setValueAtTime(0.06, now);
+      subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+      osc.connect(subGain);
+      subGain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.105);
     } else {
       // railgun
       osc.type = 'sine';

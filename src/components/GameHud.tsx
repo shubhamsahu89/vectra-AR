@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   CHARACTERS,
   WEAPONS,
@@ -17,6 +17,7 @@ import {
 } from './ArenaCanvas';
 import { VirtualJoystick } from './VirtualJoystick';
 import { SettingsModal } from './SettingsModal';
+import { MatchReplayMap } from './MatchReplayMap';
 import { HudLayoutState, getHudElementStyle } from '../game/hudLayout';
 
 interface GameHudProps {
@@ -90,6 +91,8 @@ export const GameHud: React.FC<GameHudProps> = ({
 }) => {
   const [ghostHpPct, setGhostHpPct] = useState(100);
   const [ghostStamPct, setGhostStamPct] = useState(100);
+  const [fireActive, setFireActive] = useState(false);
+  const fireDragRef = useRef<{ pointerId: number; lastX: number; lastY: number } | null>(null);
 
   const hpPct = Math.max(0, Math.min(100, (telemetry.hp / Math.max(1, telemetry.maxHp)) * 100));
   const stamPct = Math.max(
@@ -318,7 +321,13 @@ export const GameHud: React.FC<GameHudProps> = ({
                           {w.keyBinding}
                         </span>
                         <span className="text-[11px] font-display font-bold uppercase whitespace-nowrap">
-                          {showTouchControls ? w.name.split(' ')[1].slice(0, 4) : w.name.split(' ')[1]}
+                          {showTouchControls
+                            ? wid === 'flamethrower'
+                              ? 'PYRO'
+                              : w.name.split(' ')[1].slice(0, 4)
+                            : wid === 'flamethrower'
+                              ? 'Pyro'
+                              : w.name.split(' ')[1]}
                         </span>
                       </div>
                     </button>
@@ -379,53 +388,99 @@ export const GameHud: React.FC<GameHudProps> = ({
                 />
               </div>
 
-              {/* LOOK Joystick */}
-              <div
-                style={getHudElementStyle(hudLayout.elements.lookStick)}
-                className="z-20 pointer-events-auto"
-              >
-                <VirtualJoystick
-                  label="LOOK"
-                  sublabel="AIM"
-                  accent="sky"
-                  size={108}
-                  knobSize={44}
-                  ariaLabel="Camera Look Joystick (Look Left, Right, Up, and Down)"
-                  testId="joystick-look"
-                  onChange={(x, y) => {
-                    controlsRef.current?.setTouchLook(x, y);
-                  }}
-                />
-              </div>
-
-              {/* FIRE Button */}
+              {/* CIRCULAR DRAG-TO-FIRE BUTTON (Hold to shoot, drag finger to aim yaw + pitch) */}
               <div
                 style={getHudElementStyle(hudLayout.elements.fireBtn)}
                 className="z-20 pointer-events-auto touch-none"
               >
                 <button
                   type="button"
-                  aria-label="Fire Weapon"
+                  aria-label="Fire and Drag to Aim"
                   data-testid="btn-mobile-fire"
                   onPointerDown={(e) => {
                     e.stopPropagation();
-                    e.currentTarget.setPointerCapture?.(e.pointerId);
+                    e.preventDefault();
+                    try {
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                    } catch {
+                      // ignore
+                    }
+                    fireDragRef.current = {
+                      pointerId: e.pointerId,
+                      lastX: e.clientX,
+                      lastY: e.clientY,
+                    };
+                    setFireActive(true);
                     controlsRef.current?.triggerFire();
                     controlsRef.current?.setFireHeld(true);
                   }}
-                  onPointerUp={(e) => {
+                  onPointerMove={(e) => {
+                    const drag = fireDragRef.current;
+                    if (!drag || drag.pointerId !== e.pointerId) return;
                     e.stopPropagation();
+                    e.preventDefault();
+                    const dx = e.clientX - drag.lastX;
+                    const dy = e.clientY - drag.lastY;
+                    drag.lastX = e.clientX;
+                    drag.lastY = e.clientY;
+                    if (dx !== 0 || dy !== 0) {
+                      controlsRef.current?.addLookDelta(dx, dy);
+                    }
+                  }}
+                  onPointerUp={(e) => {
+                    if (fireDragRef.current?.pointerId === e.pointerId) {
+                      fireDragRef.current = null;
+                    }
+                    e.stopPropagation();
+                    setFireActive(false);
                     controlsRef.current?.setFireHeld(false);
                   }}
                   onPointerCancel={(e) => {
+                    if (fireDragRef.current?.pointerId === e.pointerId) {
+                      fireDragRef.current = null;
+                    }
                     e.stopPropagation();
+                    setFireActive(false);
                     controlsRef.current?.setFireHeld(false);
                   }}
-                  onLostPointerCapture={() => controlsRef.current?.setFireHeld(false)}
+                  onLostPointerCapture={() => {
+                    fireDragRef.current = null;
+                    setFireActive(false);
+                    controlsRef.current?.setFireHeld(false);
+                  }}
                   onContextMenu={(e) => e.preventDefault()}
-                  className="w-[106px] h-12 rounded-xl bg-rose-600 active:bg-rose-500 border border-rose-400 text-sm font-display font-bold tracking-wider text-white uppercase shadow-xl touch-none select-none cursor-pointer"
+                  className={`w-[78px] h-[78px] rounded-full border-2 flex flex-col items-center justify-center gap-0.5 text-white shadow-2xl touch-none select-none cursor-pointer transition-transform ${
+                    weaponId === 'flamethrower'
+                      ? fireActive
+                        ? 'bg-orange-500 border-amber-200 scale-95'
+                        : 'bg-orange-600/95 border-orange-300'
+                      : fireActive
+                        ? 'bg-rose-500 border-rose-200 scale-95'
+                        : 'bg-rose-600/95 border-rose-300'
+                  }`}
+                  style={{
+                    boxShadow:
+                      weaponId === 'flamethrower'
+                        ? '0 0 24px rgba(249, 115, 22, 0.45)'
+                        : '0 0 24px rgba(244, 63, 94, 0.4)',
+                  }}
                 >
-                  FIRE
+                  {weaponId === 'flamethrower' ? (
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <path d="M12.5 2C12.5 2 18 6.8 18 12.2C18 16.5 15.1 20 11.5 20C7.8 20 5 17 5 13.1C5 10.2 6.8 7.6 8.3 6.2C8.1 8.1 9.1 9.5 10.3 9.7C9.6 7.4 10.7 4.2 12.5 2ZM11.6 17.5C13.6 17.5 15 15.9 15 13.9C15 12.1 13.8 10.5 12.4 9.2C11.9 10.8 10.9 11.8 9.8 12.2C9.3 12.7 8.8 13.5 8.8 14.5C8.8 16.2 10 17.5 11.6 17.5Z" />
+                    </svg>
+                  ) : (
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" aria-hidden="true">
+                      <circle cx="12" cy="12" r="7" />
+                      <line x1="12" y1="2" x2="12" y2="6" />
+                      <line x1="12" y1="18" x2="12" y2="22" />
+                      <line x1="2" y1="12" x2="6" y2="12" />
+                      <line x1="18" y1="12" x2="22" y2="12" />
+                    </svg>
+                  )}
+                  <span className="text-[10px] font-display font-bold tracking-wider uppercase leading-none">
+                    {weaponId === 'flamethrower' ? 'BURN' : 'FIRE'}
+                  </span>
                 </button>
               </div>
 
@@ -571,57 +626,67 @@ export const GameHud: React.FC<GameHudProps> = ({
         telemetry={telemetry}
         onReconnectLan={() => controlsRef.current?.reconnectLan()}
         onBack={onPauseToggle}
+        onFinishAndReplay={() => controlsRef.current?.finishMatchWithReplay()}
         onRestart={onRestart}
         onLeaveGame={onReturnTitle}
       />
 
-      {/* VICTORY / GAME OVER MODAL */}
+      {/* VICTORY / GAME OVER RUN SUMMARY + POST-MATCH REPLAY MINIMAP */}
       {gameState === 'gameover' && runSummary && (
         <div
           role="dialog"
           aria-modal="true"
           aria-labelledby="gameover-modal-title"
-          className="fixed inset-0 z-30 flex items-center justify-center p-4 pointer-events-auto"
-          style={{ backgroundColor: 'rgba(2, 6, 23, 0.82)' }}
+          className="fixed inset-0 z-30 flex items-center justify-center p-3 sm:p-4 pointer-events-auto"
+          style={{ backgroundColor: 'rgba(2, 6, 23, 0.84)' }}
         >
           <div
-            className="w-full max-w-[460px] rounded-xl border border-slate-700 p-6 shadow-2xl space-y-5"
-            style={{ backgroundColor: 'rgba(9, 13, 22, 0.96)' }}
+            className="w-full max-w-[560px] max-h-[92vh] overflow-y-auto rounded-xl border border-slate-700 p-4 sm:p-5 shadow-2xl space-y-4"
+            style={{ backgroundColor: 'rgba(9, 13, 22, 0.97)' }}
           >
-            <div>
-              <div className="text-xs font-bold uppercase tracking-widest text-amber-400">
-                {runSummary.victory ? 'Arena Sector Cleared' : 'Operative Down'}
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="text-xs font-bold uppercase tracking-widest text-amber-400">
+                  {runSummary.victory ? 'Arena Sector Cleared' : 'Operative Down'}
+                </div>
+                <h2
+                  id="gameover-modal-title"
+                  className="font-display text-2xl sm:text-3xl font-bold uppercase tracking-wide text-slate-50 mt-0.5"
+                >
+                  {runSummary.victory ? 'Tactical Victory' : 'Combat Summary'}
+                </h2>
               </div>
-              <h2
-                id="gameover-modal-title"
-                className="font-display text-3xl font-bold uppercase tracking-wide text-slate-50 mt-0.5"
-              >
-                {runSummary.victory ? 'Tactical Victory' : 'Combat Defeat'}
-              </h2>
+              <div className="text-right font-mono-tabular text-xs text-slate-400">
+                <div>Time</div>
+                <div className="text-sm font-bold text-slate-100">{runSummary.clearTimeSec}s</div>
+              </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-2.5">
-              <div className="p-3 rounded-lg bg-slate-900 border border-slate-800">
+            <div className="grid grid-cols-3 gap-2">
+              <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
                 <div className="text-[10px] uppercase text-slate-400">Score / Best</div>
-                <div className="text-lg font-bold font-mono-tabular text-amber-400 mt-0.5">
+                <div className="text-base sm:text-lg font-bold font-mono-tabular text-amber-400 mt-0.5">
                   {runSummary.score} <span className="text-xs text-slate-500">/ {runSummary.bestScore}</span>
                 </div>
               </div>
-              <div className="p-3 rounded-lg bg-slate-900 border border-slate-800">
+              <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
                 <div className="text-[10px] uppercase text-slate-400">Eliminations</div>
-                <div className="text-lg font-bold font-mono-tabular text-slate-100 mt-0.5">
+                <div className="text-base sm:text-lg font-bold font-mono-tabular text-slate-100 mt-0.5">
                   {runSummary.eliminations}
                 </div>
               </div>
-              <div className="p-3 rounded-lg bg-slate-900 border border-slate-800">
+              <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
                 <div className="text-[10px] uppercase text-slate-400">Cover Shattered</div>
-                <div className="text-lg font-bold font-mono-tabular text-sky-300 mt-0.5">
+                <div className="text-base sm:text-lg font-bold font-mono-tabular text-sky-300 mt-0.5">
                   {runSummary.coverDestroyed}
                 </div>
               </div>
             </div>
 
-            <div className="flex items-center gap-3 pt-2">
+            {/* Top-Down Telemetry Replay Minimap */}
+            <MatchReplayMap replay={runSummary.replay} />
+
+            <div className="flex items-center gap-3 pt-1">
               <button
                 type="button"
                 data-start="true"

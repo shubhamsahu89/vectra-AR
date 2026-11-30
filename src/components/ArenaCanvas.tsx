@@ -17,6 +17,7 @@ import {
   createInitialArenaCover,
   stepStamina,
   applyCombatDamage,
+  stepBurnEffect,
   applyCoverDamage,
   resolveCircleAABB,
   computeBotDecision,
@@ -30,6 +31,14 @@ import {
 } from '../game/models';
 import { soundFX } from '../game/sound';
 import { resolveLanTarget } from '../game/network';
+import {
+  MatchReplayData,
+  ReplayActionEvent,
+  ReplayCoverSnapshot,
+  ReplayEventKind,
+  ReplayFrame,
+  saveLastReplay,
+} from '../game/replay';
 
 export type GameState = 'title' | 'playing' | 'paused' | 'gameover';
 export type PlayMode = 'practice' | 'multiplayer';
@@ -69,6 +78,7 @@ export interface RunSummary {
   coverDestroyed: number;
   clearTimeSec: number;
   mode: PlayMode;
+  replay: MatchReplayData;
 }
 
 export interface ArenaControlsRef {
@@ -82,6 +92,8 @@ export interface ArenaControlsRef {
   setTouchLook: (dx: number, dy: number) => void;
   setTouchElevate: (dir: number) => void;
   addLookYaw: (deltaYaw: number) => void;
+  addLookDelta: (dxPx: number, dyPx: number) => void;
+  finishMatchWithReplay: () => void;
   reconnectLan: () => void;
   resetMatch: () => void;
 }
@@ -274,6 +286,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.domElement.dataset.testid = 'arena-canvas';
+    renderer.domElement.style.touchAction = 'none';
     mount.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
@@ -536,6 +549,8 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       telegraphTimer: 0,
       dashTimer: 0,
       hitFlashTimer: 0,
+      burnTimer: 0,
+      burnDps: 0,
     };
 
     // Opponent Combatants (AI Bots in Practice Mode OR Remote Players in Multiplayer)
@@ -561,6 +576,19 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
 
       const telegraphBeam = entry.group.getObjectByName('telegraphBeam');
       if (telegraphBeam) telegraphBeam.visible = op.telegraphTimer > 0.05;
+
+      const burnFlames = entry.group.getObjectByName('burnFlames');
+      if (burnFlames) {
+        const isBurning = op.alive && (op.burnTimer ?? 0) > 0;
+        burnFlames.visible = isBurning;
+        if (isBurning) {
+          const nowPulse = performance.now() * 0.02;
+          burnFlames.rotation.y = nowPulse * 0.45;
+          const sx = 0.88 + Math.sin(nowPulse + op.x) * 0.22;
+          const sy = 0.92 + Math.cos(nowPulse * 1.3 + op.z) * 0.24;
+          burnFlames.scale.set(sx, sy, sx);
+        }
+      }
     }
 
     function clearPracticeBots() {
@@ -829,6 +857,10 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
                 localPlayer.hp = msg.hp;
                 localPlayer.shield = msg.shield;
                 localPlayer.alive = msg.alive;
+                if (typeof msg.burnDps === 'number' && typeof msg.burnDuration === 'number' && msg.burnDps > 0) {
+                  localPlayer.burnDps = msg.burnDps;
+                  localPlayer.burnTimer = Math.max(localPlayer.burnTimer ?? 0, msg.burnDuration);
+                }
                 cameraShakeTrauma = Math.min(1, cameraShakeTrauma + 0.45);
               } else {
                 const op = opponents.get(msg.targetId);
@@ -836,6 +868,10 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
                   op.hp = msg.hp;
                   op.shield = msg.shield;
                   op.alive = msg.alive;
+                  if (typeof msg.burnDps === 'number' && typeof msg.burnDuration === 'number' && msg.burnDps > 0) {
+                    op.burnDps = msg.burnDps;
+                    op.burnTimer = Math.max(op.burnTimer ?? 0, msg.burnDuration);
+                  }
                   syncOpponentMesh(op);
                 }
               }
@@ -919,7 +955,96 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
     let coverDestroyedCount = 0;
     let bestScore = 0;
     let matchStartTime = performance.now();
+    let matchElapsedSec = 0;
     let killFeedText = 'ARENA LINK ESTABLISHED · READY FOR ENGAGEMENT';
+
+    // Match Telemetry Replay Recorder (10Hz positions + discrete action events)
+    const snapshotInitialCovers = (): ReplayCoverSnapshot[] =>
+      coversState.map((c) => ({
+        id: c.id,
+        type: c.type,
+        x: Number(c.x.toFixed(2)),
+        z: Number(c.z.toFixed(2)),
+        width: c.width,
+        depth: c.depth,
+      }));
+
+    let replayInitialCovers: ReplayCoverSnapshot[] = snapshotInitialCovers();
+    let replayFrames: ReplayFrame[] = [];
+    let replayEvents: ReplayActionEvent[] = [];
+    let lastReplaySampleSec = -1;
+
+    function recordReplayFrame(force = false) {
+      if (!force && matchElapsedSec - lastReplaySampleSec < 0.1) return;
+      if (replayFrames.length >= 2400 && !force) return;
+      lastReplaySampleSec = matchElapsedSec;
+      const oppSamples = Array.from(opponents.values()).map((op) => ({
+        id: op.id,
+        name: op.name,
+        x: Number(op.x.toFixed(2)),
+        z: Number(op.z.toFixed(2)),
+        yaw: Number(op.yaw.toFixed(2)),
+        alive: op.alive,
+        isBot: op.isBot,
+        burning: (op.burnTimer ?? 0) > 0 && op.alive,
+        characterId: op.characterId,
+      }));
+      replayFrames.push({
+        t: Number(matchElapsedSec.toFixed(2)),
+        player: {
+          x: Number(localPlayer.x.toFixed(2)),
+          z: Number(localPlayer.z.toFixed(2)),
+          yaw: Number(localPlayer.yaw.toFixed(2)),
+          hp: Math.round(localPlayer.hp),
+          maxHp: localPlayer.maxHp,
+          alive: localPlayer.alive,
+          ultActive: localPlayer.ultimateActiveTimer > 0,
+          burning: (localPlayer.burnTimer ?? 0) > 0 && localPlayer.alive,
+        },
+        opponents: oppSamples,
+      });
+    }
+
+    function recordReplayEvent(
+      kind: ReplayEventKind,
+      x: number,
+      z: number,
+      opts?: { tx?: number; tz?: number; coverId?: string; label?: string }
+    ) {
+      if (replayEvents.length >= 1200) return;
+      replayEvents.push({
+        t: Number(matchElapsedSec.toFixed(2)),
+        kind,
+        x: Number(x.toFixed(2)),
+        z: Number(z.toFixed(2)),
+        tx: opts?.tx !== undefined ? Number(opts.tx.toFixed(2)) : undefined,
+        tz: opts?.tz !== undefined ? Number(opts.tz.toFixed(2)) : undefined,
+        coverId: opts?.coverId,
+        label: opts?.label,
+      });
+    }
+
+    function buildReplayData(): MatchReplayData {
+      recordReplayFrame(true);
+      const durationSec = Math.max(
+        0.1,
+        Number(
+          Math.max(
+            matchElapsedSec,
+            replayFrames[replayFrames.length - 1]?.t ?? 0
+          ).toFixed(2)
+        )
+      );
+      const data: MatchReplayData = {
+        durationSec,
+        arenaHalfSize: ARENA_HALF_SIZE,
+        initialCovers: replayInitialCovers,
+        frames: replayFrames.slice(),
+        events: replayEvents.slice(),
+      };
+      saveLastReplay(data);
+      return data;
+    }
 
     function resetMatchState() {
       const cfg = propsRef.current;
@@ -943,6 +1068,8 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       localPlayer.eliminations = 0;
       localPlayer.deaths = 0;
       localPlayer.alive = true;
+      localPlayer.burnTimer = 0;
+      localPlayer.burnDps = 0;
       localPlayer.x = 0;
       localPlayer.y = 0;
       localPlayer.z = 17;
@@ -957,6 +1084,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       touchFireHeld = false;
       coverDestroyedCount = 0;
       matchStartTime = performance.now();
+      matchElapsedSec = 0;
       killFeedText = 'SECTOR CALIBRATED · ALL TARGETS LIVE';
 
       coversState = createInitialArenaCover();
@@ -971,6 +1099,12 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           connectWebSocket(true);
         }
       }
+
+      replayInitialCovers = snapshotInitialCovers();
+      replayFrames = [];
+      replayEvents = [];
+      lastReplaySampleSec = -1;
+      recordReplayFrame(true);
     }
 
     function executeReload() {
@@ -1000,6 +1134,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       (shockwaveMesh.material as THREE.MeshBasicMaterial).color.setHex(charSpec.primaryColor);
       shockwaveMesh.visible = true;
       shockwaveTimer = 0.65;
+      recordReplayEvent('ultimate', localPlayer.x, localPlayer.z, { label: charSpec.ultimateName });
 
       if (localPlayer.characterId === 'vanguard') {
         // EMP Nova Pulse: +60 Overshield + 90 DMG in 14m radius + shatters weakened cover
@@ -1015,10 +1150,13 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
             op.alive = dmgRes.alive;
             spawnParticles(op.x, 1.2, op.z, 18, 0xf59e0b, 8, 1.2);
             if (dmgRes.defeatedNow) {
+              op.burnTimer = 0;
+              op.burnDps = 0;
               localPlayer.eliminations += 1;
               localPlayer.score += 150;
               op.respawnTimer = 2.8;
               soundFX.playHit(true);
+              recordReplayEvent('elim', op.x, op.z, { label: op.name });
             }
           }
         }
@@ -1040,10 +1178,13 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           op.alive = dmgRes.alive;
           spawnParticles(op.x, 1.4, op.z, 24, 0xef4444, 10, 1.4);
           if (dmgRes.defeatedNow) {
+            op.burnTimer = 0;
+            op.burnDps = 0;
             localPlayer.eliminations += 1;
             localPlayer.score += 150;
             op.respawnTimer = 2.8;
             soundFX.playHit(true);
+            recordReplayEvent('elim', op.x, op.z, { label: op.name });
           }
         }
         // Also fracture nearest 3 covers
@@ -1054,6 +1195,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
             cov.respawnTimer = 12;
             coverDestroyedCount += 1;
             spawnParticles(cov.x, 1.0, cov.z, 20, 0xef4444, 9, 1.3);
+            recordReplayEvent('cover_break', cov.x, cov.z, { coverId: cov.id });
           }
         }
       }
@@ -1081,10 +1223,14 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         return;
       }
 
+      const isFlamethrower = localPlayer.weaponId === 'flamethrower';
       const isPhantomUlt = localPlayer.characterId === 'phantom' && localPlayer.ultimateActiveTimer > 0;
       localPlayer.ammo = Math.max(0, localPlayer.ammo - 1);
       fireCooldown = 1 / (wSpec.fireRate * (isPhantomUlt ? 1.65 : 1.0));
-      recoilOffset = Math.min(0.22, recoilOffset + (localPlayer.weaponId === 'carbine' ? 0.06 : 0.14));
+      recoilOffset = Math.min(
+        0.22,
+        recoilOffset + (isFlamethrower ? 0.028 : localPlayer.weaponId === 'carbine' ? 0.06 : 0.14)
+      );
 
       soundFX.playShot(localPlayer.weaponId);
 
@@ -1099,6 +1245,8 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         muzzleY,
         localPlayer.z + forwardZ * 0.7
       );
+
+      let recordedPrimaryShot = false;
 
       for (let p = 0; p < wSpec.pellets; p++) {
         const spreadAngle = (Math.random() - 0.5) * wSpec.spreadRad;
@@ -1136,6 +1284,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         }
 
         // Check Opponent intersections along 3D ray (generous 1.05m horizontal & 1.25m vertical hitbox)
+        const opHitRadius = isFlamethrower ? 1.32 : 1.08;
         for (const op of opponents.values()) {
           if (!op.alive) continue;
           if (propsRef.current.playMode === 'multiplayer' && op.isBot) continue;
@@ -1150,7 +1299,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
             const hitZ = localPlayer.z + dirZ * proj;
             const horizDist = Math.hypot(hitX - op.x, hitZ - op.z);
             const vertDist = Math.abs(hitY - targetY);
-            if (horizDist <= 1.08 && vertDist <= 1.25) {
+            if (horizDist <= opHitRadius && vertDist <= 1.25) {
               closestDist = proj;
               hitOpponent = op;
               hitCover = null;
@@ -1163,7 +1312,30 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           Math.max(0.05, muzzleY + dirY * closestDist),
           localPlayer.z + dirZ * closestDist
         );
-        spawnTracer(muzzlePos, endPos, skinSpec.emissiveHex);
+
+        if (isFlamethrower) {
+          // Billowing fiery cone particles along the flamethrower jet
+          spawnTracer(muzzlePos, endPos, p === 0 ? 0xf97316 : 0xfacc15);
+          const steps = 3;
+          for (let s = 1; s <= steps; s++) {
+            const frac = (s / (steps + 0.4)) * (0.7 + Math.random() * 0.35);
+            const fx = muzzlePos.x + (endPos.x - muzzlePos.x) * frac + (Math.random() - 0.5) * 0.45 * frac;
+            const fy = Math.max(0.15, muzzlePos.y + (endPos.y - muzzlePos.y) * frac + (Math.random() - 0.35) * 0.3);
+            const fz = muzzlePos.z + (endPos.z - muzzlePos.z) * frac + (Math.random() - 0.5) * 0.45 * frac;
+            const flameColor = s === 1 ? 0xfef08a : s === 2 ? 0xf97316 : 0xef4444;
+            spawnParticles(fx, fy, fz, 2, flameColor, 3.2, 1.35 + frac * 0.65);
+          }
+        } else {
+          spawnTracer(muzzlePos, endPos, skinSpec.emissiveHex);
+        }
+
+        if (!recordedPrimaryShot) {
+          recordedPrimaryShot = true;
+          recordReplayEvent(isFlamethrower ? 'flame' : 'fire', localPlayer.x, localPlayer.z, {
+            tx: endPos.x,
+            tz: endPos.z,
+          });
+        }
 
         if (hitOpponent) {
           const dmgRes = applyCombatDamage(hitOpponent, wSpec.damage);
@@ -1172,11 +1344,34 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           hitOpponent.alive = dmgRes.alive;
           hitOpponent.hitFlashTimer = 0.08;
 
-          localPlayer.score += 25;
-          localPlayer.ultimateCharge = Math.min(100, localPlayer.ultimateCharge + 9);
-          spawnParticles(endPos.x, 1.3, endPos.z, 8, skinSpec.emissiveHex, 6, 0.9);
+          // Ignite burning DoT effect when hitting with Flamethrower
+          if (wSpec.burnDps && wSpec.burnDuration && hitOpponent.alive) {
+            const wasBurning = (hitOpponent.burnTimer ?? 0) > 0;
+            hitOpponent.burnTimer = wSpec.burnDuration;
+            hitOpponent.burnDps = wSpec.burnDps;
+            if (!wasBurning) {
+              recordReplayEvent('burn_ignite', hitOpponent.x, hitOpponent.z, {
+                label: hitOpponent.name,
+              });
+              killFeedText = `IGNITED ${hitOpponent.name} · BURNING (${wSpec.burnDps} DPS)`;
+            }
+          }
+
+          localPlayer.score += isFlamethrower ? 12 : 25;
+          localPlayer.ultimateCharge = Math.min(100, localPlayer.ultimateCharge + (isFlamethrower ? 4 : 9));
+          spawnParticles(
+            endPos.x,
+            1.3,
+            endPos.z,
+            isFlamethrower ? 10 : 8,
+            isFlamethrower ? 0xf97316 : skinSpec.emissiveHex,
+            6,
+            isFlamethrower ? 1.25 : 0.9
+          );
 
           if (dmgRes.defeatedNow) {
+            hitOpponent.burnTimer = 0;
+            hitOpponent.burnDps = 0;
             localPlayer.eliminations += 1;
             localPlayer.score += 125;
             localPlayer.ultimateCharge = Math.min(100, localPlayer.ultimateCharge + 24);
@@ -1186,6 +1381,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
             killFeedText = `ELIMINATED ${hitOpponent.name} (+150 PTS)`;
             soundFX.playHit(true);
             spawnParticles(hitOpponent.x, 1.2, hitOpponent.z, 22, 0xef4444, 9, 1.3);
+            recordReplayEvent('elim', hitOpponent.x, hitOpponent.z, { label: hitOpponent.name });
           } else {
             soundFX.playHit(false);
           }
@@ -1196,6 +1392,8 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
                 type: 'combat:hitPlayer',
                 targetId: hitOpponent.id,
                 damage: wSpec.damage,
+                burnDps: wSpec.burnDps,
+                burnDuration: wSpec.burnDuration,
               })
             );
           }
@@ -1203,7 +1401,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           const covRes = applyCoverDamage(hitCover, wSpec, charSpec);
           hitCover.hp = covRes.hp;
           hitCover.destroyed = covRes.destroyed;
-          spawnParticles(endPos.x, 1.1, endPos.z, 6, 0x94a3b8, 5, 0.8);
+          spawnParticles(endPos.x, 1.1, endPos.z, 6, isFlamethrower ? 0xf97316 : 0x94a3b8, 5, 0.8);
 
           if (covRes.shatteredNow) {
             hitCover.respawnTimer = 14.0;
@@ -1214,6 +1412,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
             cameraShakeTrauma = Math.min(1, cameraShakeTrauma + 0.28);
             soundFX.playCoverShatter();
             spawnParticles(hitCover.x, 1.0, hitCover.z, 24, 0xf59e0b, 8.5, 1.35);
+            recordReplayEvent('cover_break', hitCover.x, hitCover.z, { coverId: hitCover.id });
 
             if (covRes.grantsPickup) {
               localPlayer.hp = Math.min(localPlayer.maxHp, localPlayer.hp + 35);
@@ -1227,9 +1426,12 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
                   op.hp = splash.hp;
                   op.alive = splash.alive;
                   if (splash.defeatedNow) {
+                    op.burnTimer = 0;
+                    op.burnDps = 0;
                     localPlayer.eliminations += 1;
                     localPlayer.score += 150;
                     op.respawnTimer = 2.6;
+                    recordReplayEvent('elim', op.x, op.z, { label: op.name });
                   }
                 }
               }
@@ -1300,6 +1502,31 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       addLookYaw: (deltaYaw: number) => {
         localPlayer.yaw -= deltaYaw;
       },
+      addLookDelta: (dxPx: number, dyPx: number) => {
+        const lookSens = propsRef.current.lookSensitivity || 1;
+        const sensitivity = 0.0062 * lookSens;
+        localPlayer.yaw -= dxPx * sensitivity;
+        playerPitch = THREE.MathUtils.clamp(
+          playerPitch - dyPx * sensitivity * 0.85,
+          -1.05,
+          1.05
+        );
+      },
+      finishMatchWithReplay: () => {
+        const cfg = propsRef.current;
+        bestScore = Math.max(bestScore, localPlayer.score);
+        const clearTimeSec = Math.max(1, Math.round(matchElapsedSec));
+        cfg.onGameOver({
+          victory: localPlayer.eliminations >= 10,
+          score: localPlayer.score,
+          bestScore,
+          eliminations: localPlayer.eliminations,
+          coverDestroyed: coverDestroyedCount,
+          clearTimeSec,
+          mode: cfg.playMode,
+          replay: buildReplayData(),
+        });
+      },
       reconnectLan: () => {
         reconnectAttempt = 0;
         connectWebSocket(true);
@@ -1318,6 +1545,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         if (e.code === 'Digit1') controlsRef.current?.switchWeapon('carbine');
         if (e.code === 'Digit2') controlsRef.current?.switchWeapon('scattergun');
         if (e.code === 'Digit3') controlsRef.current?.switchWeapon('railgun');
+        if (e.code === 'Digit4') controlsRef.current?.switchWeapon('flamethrower');
         if (e.code === 'KeyR') executeReload();
         if (e.code === 'KeyQ' || e.code === 'KeyE') executeUltimate();
         if (e.code === 'KeyF') executeFire();
@@ -1366,28 +1594,20 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
 
     const onPointerMove = (e: PointerEvent) => {
       if (propsRef.current.gameState !== 'playing') return;
+      const lookSens = propsRef.current.lookSensitivity || 1;
       if (document.pointerLockElement === renderer.domElement) {
-        localPlayer.yaw -= e.movementX * 0.0032;
-        playerPitch = THREE.MathUtils.clamp(playerPitch - e.movementY * 0.0028, -1.05, 1.05);
+        localPlayer.yaw -= e.movementX * 0.0032 * lookSens;
+        playerPitch = THREE.MathUtils.clamp(playerPitch - e.movementY * 0.0028 * lookSens, -1.05, 1.05);
         return;
       }
       if (canvasLookPointerId !== null && e.pointerId === canvasLookPointerId && lastPointerX !== null && lastPointerY !== null) {
         const dx = e.clientX - lastPointerX;
         const dy = e.clientY - lastPointerY;
-        const sensitivity = e.pointerType === 'touch' ? 0.0062 : 0.005;
+        const sensitivity = (e.pointerType === 'touch' ? 0.0062 : 0.005) * lookSens;
         localPlayer.yaw -= dx * sensitivity;
         playerPitch = THREE.MathUtils.clamp(playerPitch - dy * sensitivity * 0.85, -1.05, 1.05);
         lastPointerX = e.clientX;
         lastPointerY = e.clientY;
-        return;
-      }
-      if (e.pointerType !== 'touch' && e.target === renderer.domElement) {
-        // Subtle horizontal cursor gaze steering on desktop mouse hover over canvas
-        const rect = renderer.domElement.getBoundingClientRect();
-        const normX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
-        if (Math.abs(normX) > 0.35) {
-          localPlayer.yaw -= (normX - Math.sign(normX) * 0.35) * 0.022;
-        }
       }
     };
 
@@ -1558,7 +1778,8 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           const heroMesh = createOperativeMesh(cfg.characterId, cfg.weaponId, cfg.skinId, false);
           showcaseAnchor.add(heroMesh);
         }
-        showcaseAnchor.rotation.y = elapsedTotal * 0.55 - 0.35;
+        // Face the camera so the stylized operative face & weapon silhouette are clearly visible
+        showcaseAnchor.rotation.y = Math.PI - 0.28 + Math.sin(elapsedTotal * 0.55) * 0.52;
         camera.position.set(0.35 + Math.sin(elapsedTotal * 0.35) * 0.25, 1.55, 18.0);
         camera.lookAt(0.55, 1.15, 14.5);
       } else {
@@ -1571,6 +1792,33 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           hitstopTimer = Math.max(0, hitstopTimer - dt);
         }
         const simDt = hitstopTimer > 0 ? 0 : dt;
+        matchElapsedSec += simDt;
+        recordReplayFrame();
+
+        // Step burning DoT on local player (if ignited by LAN flamethrower)
+        if (localPlayer.alive && (localPlayer.burnTimer ?? 0) > 0 && simDt > 0) {
+          const selfBurn = stepBurnEffect(localPlayer, simDt);
+          localPlayer.hp = selfBurn.hp;
+          localPlayer.shield = selfBurn.shield;
+          localPlayer.alive = selfBurn.alive;
+          localPlayer.burnTimer = selfBurn.burnTimer;
+          if (selfBurn.defeatedNow) {
+            localPlayer.deaths += 1;
+            recordReplayEvent('player_down', localPlayer.x, localPlayer.z);
+            bestScore = Math.max(bestScore, localPlayer.score);
+            const clearTimeSec = Math.max(1, Math.round(matchElapsedSec));
+            cfg.onGameOver({
+              victory: false,
+              score: localPlayer.score,
+              bestScore,
+              eliminations: localPlayer.eliminations,
+              coverDestroyed: coverDestroyedCount,
+              clearTimeSec,
+              mode: cfg.playMode,
+              replay: buildReplayData(),
+            });
+          }
+        }
 
         // Cooldowns & Timers
         if (fireCooldown > 0) fireCooldown = Math.max(0, fireCooldown - simDt);
@@ -1677,6 +1925,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         if (stamStep.dashed) {
           localPlayer.dashTimer = 0.18;
           soundFX.playDash();
+          recordReplayEvent('dash', localPlayer.x, localPlayer.z);
         }
         if (localPlayer.dashTimer > 0) {
           localPlayer.dashTimer = Math.max(0, localPlayer.dashTimer - simDt);
@@ -1795,6 +2044,41 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
             continue;
           }
 
+          if (op.alive && (op.burnTimer ?? 0) > 0 && simDt > 0) {
+            const burnStep = stepBurnEffect(op, simDt);
+            op.hp = burnStep.hp;
+            op.shield = burnStep.shield;
+            op.alive = burnStep.alive;
+            op.burnTimer = burnStep.burnTimer;
+
+            if (Math.random() < simDt * 14) {
+              spawnParticles(
+                op.x + (Math.random() - 0.5) * 0.5,
+                op.y + 0.9 + Math.random() * 0.6,
+                op.z + (Math.random() - 0.5) * 0.5,
+                1,
+                Math.random() > 0.45 ? 0xf97316 : 0xfef08a,
+                2.4,
+                0.95
+              );
+            }
+
+            if (burnStep.defeatedNow) {
+              op.burnTimer = 0;
+              op.burnDps = 0;
+              op.respawnTimer = 2.6;
+              localPlayer.eliminations += 1;
+              localPlayer.score += 150;
+              localPlayer.ultimateCharge = Math.min(100, localPlayer.ultimateCharge + 24);
+              killFeedText = `BURNED DOWN ${op.name} (+150 PTS)`;
+              soundFX.playHit(true);
+              spawnParticles(op.x, 1.2, op.z, 22, 0xf97316, 8.5, 1.3);
+              recordReplayEvent('elim', op.x, op.z, { label: op.name });
+              syncOpponentMesh(op);
+              continue;
+            }
+          }
+
           if (op.isBot && simDt > 0) {
             const dec = computeBotDecision(op, localPlayer, elapsedTotal);
             op.yaw = dec.aimYaw;
@@ -1837,6 +2121,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
                     localPlayer.z + (hitsPlayer ? 0 : (Math.random() - 0.5) * 2.5)
                   );
                   spawnTracer(startVec, endVec, 0xef4444);
+                  recordReplayEvent('bot_fire', op.x, op.z, { tx: endVec.x, tz: endVec.z });
                   if (hitsPlayer) {
                     const botDmg = op.archetype === 'kiter' ? 16 : 10;
                     const res = applyCombatDamage(localPlayer, botDmg);
@@ -1847,8 +2132,9 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
 
                     if (res.defeatedNow) {
                       localPlayer.deaths += 1;
+                      recordReplayEvent('player_down', localPlayer.x, localPlayer.z);
                       bestScore = Math.max(bestScore, localPlayer.score);
-                      const clearTimeSec = Math.round((performance.now() - matchStartTime) * 0.001);
+                      const clearTimeSec = Math.max(1, Math.round(matchElapsedSec));
                       cfg.onGameOver({
                         victory: false,
                         score: localPlayer.score,
@@ -1857,6 +2143,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
                         coverDestroyed: coverDestroyedCount,
                         clearTimeSec,
                         mode: cfg.playMode,
+                        replay: buildReplayData(),
                       });
                     }
                   }
@@ -1880,7 +2167,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         // Check Victory Condition (10 Eliminations in Practice or Arena Round)
         if (localPlayer.eliminations >= 10) {
           bestScore = Math.max(bestScore, localPlayer.score);
-          const clearTimeSec = Math.round((performance.now() - matchStartTime) * 0.001);
+          const clearTimeSec = Math.max(1, Math.round(matchElapsedSec));
           localPlayer.eliminations = 0; // reset before modal
           cfg.onGameOver({
             victory: true,
@@ -1890,6 +2177,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
             coverDestroyed: coverDestroyedCount,
             clearTimeSec,
             mode: cfg.playMode,
+            replay: buildReplayData(),
           });
         }
 

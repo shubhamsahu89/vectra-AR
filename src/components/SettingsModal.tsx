@@ -45,6 +45,7 @@ interface SettingsModalProps {
   onReconnectLan: () => void;
   onBack: () => void;
   onRestart?: () => void;
+  onFinishAndReplay?: () => void;
   onLeaveGame?: () => void;
   onOpenApkModal?: () => void;
 }
@@ -81,6 +82,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onReconnectLan,
   onBack,
   onRestart,
+  onFinishAndReplay,
   onLeaveGame,
   onOpenApkModal,
 }) => {
@@ -448,10 +450,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 })}
               </div>
 
-              {/* Look Joystick Sensitivity */}
+              {/* Touch Aim Sensitivity */}
               <div className="flex items-center justify-between gap-3 pt-1">
                 <span className="text-[11px] text-slate-300 whitespace-nowrap">
-                  Look Joystick Speed
+                  Touch Aim Sensitivity
                 </span>
                 <div className="flex items-center gap-2 flex-1 max-w-[220px]">
                   <input
@@ -477,9 +479,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <div className="flex items-center justify-between p-3 rounded-lg bg-slate-900 border border-slate-800">
               <div>
-                <div className="text-xs font-semibold text-slate-100">On-Screen Dual Joysticks</div>
+                <div className="text-xs font-semibold text-slate-100">On-Screen Touch Controls</div>
                 <div className="text-[11px] text-slate-400">
-                  Left Walk stick, Right 360° Look stick, UP/DN &amp; FIRE buttons
+                  Move joystick + circular drag-to-fire; drag empty screen to aim
                 </div>
               </div>
               <button
@@ -641,6 +643,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               >
                 Back to Game
               </button>
+              {onFinishAndReplay && (
+                <button
+                  type="button"
+                  data-testid="btn-end-and-replay"
+                  onClick={onFinishAndReplay}
+                  className="py-2.5 px-3.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/70 text-sky-200 font-display font-bold text-xs uppercase tracking-wider cursor-pointer"
+                >
+                  End &amp; Replay
+                </button>
+              )}
               {onRestart && (
                 <button
                   type="button"

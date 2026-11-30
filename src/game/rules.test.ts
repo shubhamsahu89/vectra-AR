@@ -7,12 +7,15 @@ import {
   createInitialArenaCover,
   stepStamina,
   applyCombatDamage,
+  stepBurnEffect,
   applyCoverDamage,
   getCoverStateLabel,
   resolveCircleAABB,
   computeBotDecision,
   CombatantState,
 } from './rules';
+import { MatchReplayData, sampleReplayFrameAtTime } from './replay';
+import { HUD_ELEMENT_IDS, getPresetLayout } from './hudLayout';
 
 test('stamina system drains on sprint/dash and triggers exhaustion recovery threshold', () => {
   const preset = STAMINA_PRESETS.tactical;
@@ -135,4 +138,82 @@ test('circle-AABB collision pushes combatant cleanly outside solid cover', () =>
   const res = resolveCircleAABB(1.2, 0, 0.6, 0, 0, 2.0, 2.0);
   assert.equal(res.collided, true);
   assert.ok(res.x >= 1.59, `Expected pushed x >= 1.6, got ${res.x}`);
+});
+
+test('flamethrower spec and stepBurnEffect apply burning damage over time and eliminate low-HP enemies', () => {
+  const flamethrower = WEAPONS.flamethrower;
+  assert.equal(flamethrower.keyBinding, '4');
+  assert.ok((flamethrower.burnDps ?? 0) > 0);
+  assert.ok((flamethrower.burnDuration ?? 0) > 0);
+
+  const burningTarget = {
+    hp: 30,
+    maxHp: 150,
+    shield: 10,
+    alive: true,
+    burnTimer: flamethrower.burnDuration!,
+    burnDps: flamethrower.burnDps!,
+  };
+
+  // 1 second of 14 DPS burn absorbs 10 shield + 4 HP -> 26 HP remaining
+  const tick1 = stepBurnEffect(burningTarget, 1.0);
+  assert.equal(tick1.shield, 0);
+  assert.equal(tick1.hp, 26);
+  assert.equal(tick1.alive, true);
+  assert.equal(tick1.defeatedNow, false);
+  assert.ok(tick1.burnTimer < burningTarget.burnTimer);
+
+  // Another 2 seconds of 14 DPS burn deals 28 damage -> eliminates target and clears burnTimer
+  const tick2 = stepBurnEffect({ ...burningTarget, ...tick1 }, 2.0);
+  assert.equal(tick2.hp, 0);
+  assert.equal(tick2.alive, false);
+  assert.equal(tick2.defeatedNow, true);
+  assert.equal(tick2.burnTimer, 0);
+});
+
+test('sampleReplayFrameAtTime smoothly interpolates movement between telemetry snapshots', () => {
+  const replay: MatchReplayData = {
+    durationSec: 2,
+    arenaHalfSize: 28,
+    initialCovers: [],
+    frames: [
+      {
+        t: 0,
+        player: { x: 0, z: 10, yaw: 0, hp: 150, maxHp: 150, alive: true, ultActive: false, burning: false },
+        opponents: [
+          { id: 'bot-1', name: 'BOT', x: -4, z: -4, yaw: 0, alive: true, isBot: true, burning: false, characterId: 'vanguard' },
+        ],
+      },
+      {
+        t: 2,
+        player: { x: 4, z: 6, yaw: 1, hp: 100, maxHp: 150, alive: true, ultActive: false, burning: false },
+        opponents: [
+          { id: 'bot-1', name: 'BOT', x: 0, z: 0, yaw: 0.5, alive: true, isBot: true, burning: true, characterId: 'vanguard' },
+        ],
+      },
+    ],
+    events: [],
+  };
+
+  const mid = sampleReplayFrameAtTime(replay, 1.0);
+  assert.ok(mid);
+  assert.ok(Math.abs(mid.player.x - 2) < 0.01);
+  assert.ok(Math.abs(mid.player.z - 8) < 0.01);
+  assert.equal(mid.player.hp, 125);
+  assert.ok(Math.abs(mid.opponents[0].x - -2) < 0.01);
+  assert.equal(mid.opponents[0].burning, true);
+});
+
+test('custom HUD layout excludes lookStick and preserves circular fireBtn across all presets', () => {
+  assert.equal((HUD_ELEMENT_IDS as readonly string[]).includes('lookStick'), false);
+  assert.equal(HUD_ELEMENT_IDS.includes('fireBtn'), true);
+  assert.equal(HUD_ELEMENT_IDS.includes('moveStick'), true);
+
+  for (const presetId of ['default', 'claw', 'lefty', 'compact'] as const) {
+    const layout = getPresetLayout(presetId);
+    assert.ok(layout.elements.fireBtn.visible);
+    assert.ok(layout.elements.moveStick.visible);
+    assert.ok(layout.elements.fireBtn.x >= 0 && layout.elements.fireBtn.x <= 100);
+    assert.ok(layout.elements.fireBtn.y >= 0 && layout.elements.fireBtn.y <= 100);
+  }
 });

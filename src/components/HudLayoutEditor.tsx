@@ -226,7 +226,7 @@ export const HudLayoutEditor: React.FC<HudLayoutEditorProps> = ({
             style={{ backgroundColor: 'rgba(9, 13, 22, 0.86)' }}
           >
             <div className="flex items-center gap-1">
-              {['1 CARB', '2 SCAT', '3 RAIL'].map((label, idx) => (
+              {['1 CARB', '2 SCAT', '3 RAIL', '4 PYRO'].map((label, idx) => (
                 <div
                   key={label}
                   className={`px-2 py-1 rounded-lg border text-[10px] font-display font-bold ${
@@ -260,24 +260,22 @@ export const HudLayoutEditor: React.FC<HudLayoutEditorProps> = ({
           </div>
         );
 
-      case 'lookStick':
-        return (
-          <div
-            className="relative w-[108px] h-[108px] rounded-full border-2 border-sky-400/80 flex items-center justify-center shadow-2xl"
-            style={{ backgroundColor: 'rgba(9, 13, 22, 0.78)' }}
-          >
-            <div className="w-[60px] h-[60px] rounded-full border border-slate-600/50" />
-            <div className="absolute w-[44px] h-[44px] rounded-full bg-sky-400/90 border-2 border-sky-100 text-slate-950 flex flex-col items-center justify-center">
-              <span className="text-[10px] font-display font-bold leading-none">LOOK</span>
-              <span className="text-[8px] font-mono-tabular font-bold leading-none mt-0.5">AIM</span>
-            </div>
-          </div>
-        );
-
       case 'fireBtn':
         return (
-          <div className="w-[106px] h-12 rounded-xl bg-rose-600 border border-rose-400 text-sm font-display font-bold tracking-wider text-white uppercase shadow-xl flex items-center justify-center">
-            FIRE
+          <div
+            className="w-[78px] h-[78px] rounded-full bg-rose-600/95 border-2 border-rose-300 text-white shadow-2xl flex flex-col items-center justify-center gap-0.5"
+            style={{ boxShadow: '0 0 22px rgba(244, 63, 94, 0.35)' }}
+          >
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+              <circle cx="12" cy="12" r="7" />
+              <line x1="12" y1="2" x2="12" y2="6" />
+              <line x1="12" y1="18" x2="12" y2="22" />
+              <line x1="2" y1="12" x2="6" y2="12" />
+              <line x1="18" y1="12" x2="22" y2="12" />
+            </svg>
+            <span className="text-[10px] font-display font-bold tracking-wider uppercase leading-none">
+              FIRE
+            </span>
           </div>
         );
 
@@ -374,7 +372,9 @@ export const HudLayoutEditor: React.FC<HudLayoutEditorProps> = ({
               onPointerCancel={handleItemPointerEnd}
               onLostPointerCapture={handleItemPointerEnd}
               onContextMenu={(e) => e.preventDefault()}
-              className={`touch-none cursor-grab active:cursor-grabbing rounded-xl transition-shadow ${
+              className={`touch-none cursor-grab active:cursor-grabbing ${
+                id === 'fireBtn' || id === 'moveStick' ? 'rounded-full' : 'rounded-xl'
+              } transition-shadow ${
                 isSelected
                   ? 'ring-2 ring-amber-400 shadow-[0_0_0_4px_rgba(245,158,11,0.18)]'
                   : 'ring-1 ring-slate-500/40 hover:ring-sky-400/70'
@@ -482,7 +482,7 @@ export const HudLayoutEditor: React.FC<HudLayoutEditorProps> = ({
           </div>
 
           <label className="flex items-center gap-2 text-[11px] text-slate-300 shrink-0">
-            <span className="whitespace-nowrap">Look Speed</span>
+            <span className="whitespace-nowrap">Aim Sensitivity</span>
             <input
               type="range"
               min={0.5}

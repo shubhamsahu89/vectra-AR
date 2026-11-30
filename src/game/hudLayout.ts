@@ -2,7 +2,6 @@ import React from 'react';
 
 export type HudElementId =
   | 'moveStick'
-  | 'lookStick'
   | 'fireBtn'
   | 'elevateUp'
   | 'elevateDown'
@@ -42,14 +41,13 @@ export interface HudElementMeta {
   canHide: boolean;
 }
 
-export const HUD_STORAGE_KEY = 'vectra_custom_hud_v1';
+export const HUD_STORAGE_KEY = 'vectra_custom_hud_v2';
 
 export const HUD_ELEMENT_IDS: HudElementId[] = [
   'vitals',
   'score',
   'weaponBar',
   'moveStick',
-  'lookStick',
   'fireBtn',
   'elevateUp',
   'elevateDown',
@@ -86,17 +84,10 @@ export const HUD_ELEMENT_META: Record<HudElementId, HudElementMeta> = {
     touchOnly: true,
     canHide: false,
   },
-  lookStick: {
-    id: 'lookStick',
-    label: 'Look Joystick',
-    shortDesc: '360° aim and up/down camera stick',
-    touchOnly: true,
-    canHide: false,
-  },
   fireBtn: {
     id: 'fireBtn',
-    label: 'Fire Button',
-    shortDesc: 'Primary weapon fire trigger (tap or hold)',
+    label: 'Circular Fire Button',
+    shortDesc: 'Drag-to-aim & fire trigger (tap, hold, or drag)',
     touchOnly: true,
     canHide: false,
   },
@@ -136,15 +127,15 @@ export const HUD_PRESET_INFO: Record<
 > = {
   default: {
     name: '2-Thumb Standard',
-    subtitle: 'Balanced left Move, right Look & Fire',
+    subtitle: 'Left Move stick, right circular drag-to-fire, drag empty screen to aim',
   },
   claw: {
     name: '4-Finger Claw',
-    subtitle: 'Top-left Fire, top-right Jump & Dash',
+    subtitle: 'Top-left Fire, top-right Jump & Dash, full screen free-aim',
   },
   lefty: {
     name: 'Left-Handed',
-    subtitle: 'Mirrored Move on right, Look & Fire on left',
+    subtitle: 'Mirrored Move on right, circular Fire on left',
   },
   compact: {
     name: 'Compact Clear View',
@@ -159,50 +150,46 @@ const PRESET_ELEMENTS: Record<
   default: {
     vitals: { x: 0, y: 0, scale: 1, opacity: 0.94, visible: true },
     score: { x: 84, y: 0, scale: 1, opacity: 0.94, visible: true },
-    weaponBar: { x: 50, y: 100, scale: 0.96, opacity: 0.92, visible: true },
-    moveStick: { x: 2, y: 82, scale: 1, opacity: 0.9, visible: true },
-    elevateUp: { x: 19, y: 66, scale: 1, opacity: 0.9, visible: true },
-    elevateDown: { x: 19, y: 83, scale: 1, opacity: 0.9, visible: true },
-    lookStick: { x: 98, y: 82, scale: 1, opacity: 0.9, visible: true },
-    fireBtn: { x: 80, y: 83, scale: 1.05, opacity: 0.95, visible: true },
-    dashBtn: { x: 83, y: 66, scale: 0.96, opacity: 0.9, visible: true },
-    reloadBtn: { x: 72, y: 66, scale: 0.96, opacity: 0.9, visible: true },
+    weaponBar: { x: 50, y: 100, scale: 0.94, opacity: 0.92, visible: true },
+    moveStick: { x: 3, y: 82, scale: 1, opacity: 0.9, visible: true },
+    elevateUp: { x: 20, y: 66, scale: 1, opacity: 0.9, visible: true },
+    elevateDown: { x: 20, y: 83, scale: 1, opacity: 0.9, visible: true },
+    fireBtn: { x: 92, y: 78, scale: 1.06, opacity: 0.95, visible: true },
+    dashBtn: { x: 80, y: 64, scale: 0.96, opacity: 0.9, visible: true },
+    reloadBtn: { x: 94, y: 56, scale: 0.96, opacity: 0.9, visible: true },
   },
   claw: {
     vitals: { x: 34, y: 0, scale: 0.92, opacity: 0.9, visible: true },
     score: { x: 68, y: 0, scale: 0.92, opacity: 0.9, visible: true },
-    weaponBar: { x: 50, y: 100, scale: 0.92, opacity: 0.9, visible: true },
-    moveStick: { x: 3, y: 92, scale: 1.06, opacity: 0.9, visible: true },
-    lookStick: { x: 97, y: 92, scale: 1.06, opacity: 0.9, visible: true },
-    fireBtn: { x: 3, y: 20, scale: 1.24, opacity: 0.96, visible: true },
-    elevateUp: { x: 97, y: 20, scale: 1.06, opacity: 0.92, visible: true },
-    dashBtn: { x: 86, y: 20, scale: 1.04, opacity: 0.92, visible: true },
-    elevateDown: { x: 97, y: 38, scale: 0.96, opacity: 0.88, visible: true },
-    reloadBtn: { x: 86, y: 38, scale: 0.96, opacity: 0.88, visible: true },
+    weaponBar: { x: 50, y: 100, scale: 0.9, opacity: 0.9, visible: true },
+    moveStick: { x: 3, y: 90, scale: 1.06, opacity: 0.9, visible: true },
+    fireBtn: { x: 4, y: 20, scale: 1.18, opacity: 0.96, visible: true },
+    elevateUp: { x: 96, y: 22, scale: 1.05, opacity: 0.92, visible: true },
+    dashBtn: { x: 85, y: 22, scale: 1.04, opacity: 0.92, visible: true },
+    elevateDown: { x: 96, y: 40, scale: 0.96, opacity: 0.88, visible: true },
+    reloadBtn: { x: 85, y: 40, scale: 0.96, opacity: 0.88, visible: true },
   },
   lefty: {
     vitals: { x: 0, y: 0, scale: 1, opacity: 0.94, visible: true },
     score: { x: 84, y: 0, scale: 1, opacity: 0.94, visible: true },
-    weaponBar: { x: 50, y: 100, scale: 0.96, opacity: 0.92, visible: true },
-    lookStick: { x: 2, y: 82, scale: 1, opacity: 0.9, visible: true },
-    fireBtn: { x: 20, y: 83, scale: 1.05, opacity: 0.95, visible: true },
-    dashBtn: { x: 17, y: 66, scale: 0.96, opacity: 0.9, visible: true },
-    reloadBtn: { x: 28, y: 66, scale: 0.96, opacity: 0.9, visible: true },
-    moveStick: { x: 98, y: 82, scale: 1, opacity: 0.9, visible: true },
-    elevateUp: { x: 81, y: 66, scale: 1, opacity: 0.9, visible: true },
-    elevateDown: { x: 81, y: 83, scale: 1, opacity: 0.9, visible: true },
+    weaponBar: { x: 50, y: 100, scale: 0.94, opacity: 0.92, visible: true },
+    fireBtn: { x: 8, y: 78, scale: 1.06, opacity: 0.95, visible: true },
+    dashBtn: { x: 20, y: 64, scale: 0.96, opacity: 0.9, visible: true },
+    reloadBtn: { x: 6, y: 56, scale: 0.96, opacity: 0.9, visible: true },
+    moveStick: { x: 97, y: 82, scale: 1, opacity: 0.9, visible: true },
+    elevateUp: { x: 80, y: 66, scale: 1, opacity: 0.9, visible: true },
+    elevateDown: { x: 80, y: 83, scale: 1, opacity: 0.9, visible: true },
   },
   compact: {
     vitals: { x: 0, y: 0, scale: 0.88, opacity: 0.84, visible: true },
     score: { x: 84, y: 0, scale: 0.88, opacity: 0.84, visible: true },
-    weaponBar: { x: 50, y: 100, scale: 0.86, opacity: 0.82, visible: true },
-    moveStick: { x: 1, y: 92, scale: 0.84, opacity: 0.72, visible: true },
-    elevateUp: { x: 16, y: 78, scale: 0.84, opacity: 0.72, visible: true },
-    elevateDown: { x: 16, y: 94, scale: 0.84, opacity: 0.72, visible: true },
-    lookStick: { x: 99, y: 92, scale: 0.84, opacity: 0.72, visible: true },
-    fireBtn: { x: 83, y: 92, scale: 0.9, opacity: 0.8, visible: true },
-    dashBtn: { x: 85, y: 76, scale: 0.84, opacity: 0.72, visible: true },
-    reloadBtn: { x: 75, y: 76, scale: 0.84, opacity: 0.72, visible: true },
+    weaponBar: { x: 50, y: 100, scale: 0.84, opacity: 0.82, visible: true },
+    moveStick: { x: 2, y: 90, scale: 0.84, opacity: 0.72, visible: true },
+    elevateUp: { x: 17, y: 76, scale: 0.84, opacity: 0.72, visible: true },
+    elevateDown: { x: 17, y: 92, scale: 0.84, opacity: 0.72, visible: true },
+    fireBtn: { x: 94, y: 84, scale: 0.92, opacity: 0.84, visible: true },
+    dashBtn: { x: 82, y: 74, scale: 0.84, opacity: 0.72, visible: true },
+    reloadBtn: { x: 94, y: 62, scale: 0.84, opacity: 0.72, visible: true },
   },
 };
 

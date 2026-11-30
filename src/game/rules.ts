@@ -1,5 +1,5 @@
 export type CharacterId = 'vanguard' | 'phantom' | 'bastion';
-export type WeaponId = 'carbine' | 'scattergun' | 'railgun';
+export type WeaponId = 'carbine' | 'scattergun' | 'railgun' | 'flamethrower';
 export type SkinId = 'obsidian_gold' | 'crimson_vector' | 'arctic_titanium' | 'emerald_viper';
 export type StaminaPresetId = 'tactical' | 'overdrive' | 'hardcore';
 export type BotArchetype = 'rusher' | 'kiter' | 'orbiter';
@@ -35,6 +35,8 @@ export interface WeaponSpec {
   coverMultiplier: number;
   projectileSpeed: number;
   keyBinding: string;
+  burnDps?: number;
+  burnDuration?: number;
 }
 
 export interface SkinSpec {
@@ -109,6 +111,8 @@ export interface CombatantState {
   telegraphTimer: number;
   dashTimer: number;
   hitFlashTimer: number;
+  burnTimer?: number;
+  burnDps?: number;
 }
 
 export interface TacticalConfig {
@@ -211,6 +215,23 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     coverMultiplier: 2.1,
     projectileSpeed: 110,
     keyBinding: '3',
+  },
+  flamethrower: {
+    id: 'flamethrower',
+    name: 'PY-7 Pyro Flamethrower',
+    roleClue: 'Close-Range Flame Stream · Ignites Enemies',
+    damage: 8,
+    pellets: 2,
+    spreadRad: 0.14,
+    fireRate: 11.5,
+    magSize: 60,
+    reloadTime: 1.85,
+    range: 14.5,
+    coverMultiplier: 1.25,
+    projectileSpeed: 28,
+    keyBinding: '4',
+    burnDps: 14,
+    burnDuration: 3.5,
   },
 };
 
@@ -437,6 +458,45 @@ export function applyCombatDamage(
   };
 }
 
+export function stepBurnEffect(
+  target: Pick<CombatantState, 'hp' | 'maxHp' | 'shield' | 'alive' | 'burnTimer' | 'burnDps'>,
+  dt: number
+): {
+  hp: number;
+  shield: number;
+  alive: boolean;
+  defeatedNow: boolean;
+  burnTimer: number;
+  burnDamageApplied: number;
+} {
+  const prevTimer = target.burnTimer ?? 0;
+  const dps = target.burnDps ?? 0;
+  if (!target.alive || prevTimer <= 0 || dps <= 0 || dt <= 0) {
+    return {
+      hp: target.hp,
+      shield: target.shield,
+      alive: target.alive,
+      defeatedNow: false,
+      burnTimer: target.alive ? Math.max(0, prevTimer) : 0,
+      burnDamageApplied: 0,
+    };
+  }
+
+  const activeDt = Math.min(dt, prevTimer);
+  const nextTimer = Math.max(0, prevTimer - dt);
+  const dmg = dps * activeDt;
+  const res = applyCombatDamage(target, dmg);
+
+  return {
+    hp: res.hp,
+    shield: res.shield,
+    alive: res.alive,
+    defeatedNow: res.defeatedNow,
+    burnTimer: res.alive ? nextTimer : 0,
+    burnDamageApplied: res.damageDealt,
+  };
+}
+
 export function applyCoverDamage(
   cover: DestructibleCover,
   weapon: WeaponSpec,
@@ -566,7 +626,7 @@ export function computeBotDecision(
   const perpX = -toTargetZ;
   const perpZ = toTargetX;
 
-  const aimYaw = Math.atan2(dx, dz);
+  const aimYaw = Math.atan2(-dx, -dz);
   const archetype = bot.archetype || 'rusher';
 
   if (archetype === 'rusher') {
