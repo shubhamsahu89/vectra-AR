@@ -114,12 +114,11 @@ export async function encodeCompactDesc(
     sdp: desc.sdp ? minifySdp(desc.sdp) : '',
   };
   const jsonBytes = new TextEncoder().encode(JSON.stringify(slim));
-  if (typeof CompressionStream !== 'undefined') {
-    const cs = new CompressionStream('deflate-raw');
-    const writer = cs.writable.getWriter();
-    await writer.write(jsonBytes);
-    await writer.close();
-    const compressed = new Uint8Array(await new Response(cs.readable).arrayBuffer());
+  if (typeof CompressionStream !== 'undefined' && typeof Blob !== 'undefined') {
+    const stream = new Blob([jsonBytes as BlobPart])
+      .stream()
+      .pipeThrough(new CompressionStream('deflate-raw'));
+    const compressed = new Uint8Array(await new Response(stream).arrayBuffer());
     return `${prefix}:${toBase64Url(compressed)}`;
   }
   return `${prefix}J:${toBase64Url(jsonBytes)}`;
@@ -141,12 +140,11 @@ export async function decodeCompactDesc(
   }
   if (trimmed.startsWith(`${compactPrefix}:`)) {
     const compressed = fromBase64Url(trimmed.slice(compactPrefix.length + 1));
-    if (typeof DecompressionStream !== 'undefined') {
-      const ds = new DecompressionStream('deflate-raw');
-      const writer = ds.writable.getWriter();
-      await writer.write(new Uint8Array(compressed));
-      await writer.close();
-      const raw = new Uint8Array(await new Response(ds.readable).arrayBuffer());
+    if (typeof DecompressionStream !== 'undefined' && typeof Blob !== 'undefined') {
+      const stream = new Blob([compressed as BlobPart])
+        .stream()
+        .pipeThrough(new DecompressionStream('deflate-raw'));
+      const raw = new Uint8Array(await new Response(stream).arrayBuffer());
       return JSON.parse(new TextDecoder().decode(raw)) as RTCSessionDescriptionInit;
     }
     throw new Error('DecompressionStream unavailable in this browser');
@@ -154,21 +152,36 @@ export async function decodeCompactDesc(
   throw new Error(`Invalid pair code (expected 6-char code or ${compactPrefix}: token)`);
 }
 
-async function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 1800): Promise<void> {
+async function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 800): Promise<void> {
   if (pc.iceGatheringState === 'complete') return;
   await new Promise<void>((resolve) => {
-    const timer = window.setTimeout(() => {
+    let settled = false;
+    let graceTimer: number | null = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(hardTimer);
+      if (graceTimer !== null) window.clearTimeout(graceTimer);
       pc.removeEventListener('icegatheringstatechange', onChange);
+      pc.removeEventListener('icecandidate', onCandidate);
       resolve();
-    }, timeoutMs);
+    };
+    const hardTimer = window.setTimeout(finish, timeoutMs);
     const onChange = () => {
       if (pc.iceGatheringState === 'complete') {
-        window.clearTimeout(timer);
-        pc.removeEventListener('icegatheringstatechange', onChange);
-        resolve();
+        finish();
+      }
+    };
+    const onCandidate = (ev: RTCPeerConnectionIceEvent) => {
+      if (!ev.candidate) {
+        finish();
+      } else if (graceTimer === null) {
+        // Resolve quickly 280ms after first candidate arrives instead of stalling for slow STUN timeouts
+        graceTimer = window.setTimeout(finish, 280);
       }
     };
     pc.addEventListener('icegatheringstatechange', onChange);
+    pc.addEventListener('icecandidate', onCandidate);
   });
 }
 
@@ -213,7 +226,7 @@ export class DirectP2PBridge implements MultiplayerTransport {
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    await waitForIceGathering(pc, 2400);
+    await waitForIceGathering(pc, 900);
     if (!pc.localDescription) {
       throw new Error('Failed to generate P2P invite');
     }
@@ -245,7 +258,7 @@ export class DirectP2PBridge implements MultiplayerTransport {
     await pc.setRemoteDescription(new RTCSessionDescription(offerDesc));
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
-    await waitForIceGathering(pc, 2400);
+    await waitForIceGathering(pc, 900);
     if (!pc.localDescription) {
       throw new Error('Failed to generate P2P reply');
     }
@@ -593,6 +606,20 @@ export class DirectP2PBridge implements MultiplayerTransport {
   }
 }
 
+async function fetchWithTimeout(
+  url: string,
+  init?: RequestInit,
+  timeoutMs = 2500
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export async function createShortP2PPairCode(
   bridge: DirectP2PBridge,
   signalHttpBase: string
@@ -602,11 +629,15 @@ export async function createShortP2PPairCode(
     return { shortCode: null, offlineToken };
   }
   try {
-    const res = await fetch(`${signalHttpBase}/api/signal`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ offer: offlineToken }),
-    });
+    const res = await fetchWithTimeout(
+      `${signalHttpBase}/api/signal`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ offer: offlineToken }),
+      },
+      2500
+    );
     if (!res.ok) return { shortCode: null, offlineToken };
     const data = await res.json();
     if (data?.ok && typeof data?.code === 'string') {
@@ -630,17 +661,25 @@ export async function joinByPairCode(
       throw new Error('Set a reachable Host/App URL to use 6-char codes, or paste a VP2C: offline code.');
     }
     const code = cleaned.toUpperCase();
-    const res = await fetch(`${signalHttpBase}/api/signal/${encodeURIComponent(code)}`);
+    const res = await fetchWithTimeout(
+      `${signalHttpBase}/api/signal/${encodeURIComponent(code)}`,
+      undefined,
+      3000
+    );
     const data = await res.json();
     if (!res.ok || !data?.offer) {
       throw new Error(data?.error || 'Pair code expired or not found');
     }
     const reply = await bridge.joinFromInvite(data.offer);
-    const postRes = await fetch(`${signalHttpBase}/api/signal/${encodeURIComponent(code)}/answer`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ answer: reply }),
-    });
+    const postRes = await fetchWithTimeout(
+      `${signalHttpBase}/api/signal/${encodeURIComponent(code)}/answer`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ answer: reply }),
+      },
+      3000
+    );
     if (!postRes.ok) {
       throw new Error('Failed to send P2P handshake to host');
     }
