@@ -19,6 +19,7 @@ import { VirtualJoystick } from './VirtualJoystick';
 import { SettingsModal } from './SettingsModal';
 import { MatchReplayMap } from './MatchReplayMap';
 import { HudLayoutState, getHudElementStyle } from '../game/hudLayout';
+import { DirectP2PBridge } from '../game/p2p';
 
 interface GameHudProps {
   gameState: GameState;
@@ -50,6 +51,9 @@ interface GameHudProps {
   telemetry: HudTelemetry;
   runSummary: RunSummary | null;
   controlsRef: React.MutableRefObject<ArenaControlsRef | null>;
+  onReconnectLan: (overrideHost?: string, overrideRoom?: string) => void;
+  onAttachDirectP2P: (bridge: DirectP2PBridge) => void;
+  onDisconnectDirectP2P: () => void;
   onPauseToggle: () => void;
   onRestart: () => void;
   onReturnTitle: () => void;
@@ -85,6 +89,9 @@ export const GameHud: React.FC<GameHudProps> = ({
   telemetry,
   runSummary,
   controlsRef,
+  onReconnectLan,
+  onAttachDirectP2P,
+  onDisconnectDirectP2P,
   onPauseToggle,
   onRestart,
   onReturnTitle,
@@ -165,6 +172,11 @@ export const GameHud: React.FC<GameHudProps> = ({
           {telemetry.reloading && (
             <span className="text-[11px] font-mono-tabular font-bold uppercase tracking-wider text-amber-400 hud-stroke-sm mt-0.5">
               RELOADING
+            </span>
+          )}
+          {playMode === 'multiplayer' && telemetry.hp <= 0 && (
+            <span className="text-[11px] font-mono-tabular font-bold uppercase tracking-wider text-rose-400 hud-stroke-sm mt-0.5">
+              RESPAWNING...
             </span>
           )}
         </div>
@@ -285,6 +297,20 @@ export const GameHud: React.FC<GameHudProps> = ({
                   <span className="text-[10px] text-slate-400">/10</span>
                 </div>
               </div>
+              {playMode === 'multiplayer' && (
+                <div className="pl-2 border-l border-slate-700/80">
+                  <div className="text-[9px] font-bold uppercase tracking-wider text-slate-400">
+                    LAN
+                  </div>
+                  <div
+                    className={`text-xs sm:text-sm font-bold font-mono-tabular leading-tight ${
+                      telemetry.wsConnected ? 'text-emerald-400' : 'text-amber-400'
+                    }`}
+                  >
+                    {telemetry.wsConnected ? `${telemetry.connectedPeers + 1}P` : 'OFF'}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
@@ -624,7 +650,9 @@ export const GameHud: React.FC<GameHudProps> = ({
         setHudLayout={setHudLayout}
         onOpenHudEditor={onOpenHudEditor}
         telemetry={telemetry}
-        onReconnectLan={() => controlsRef.current?.reconnectLan()}
+        onReconnectLan={onReconnectLan}
+        onAttachDirectP2P={onAttachDirectP2P}
+        onDisconnectDirectP2P={onDisconnectDirectP2P}
         onBack={onPauseToggle}
         onFinishAndReplay={() => controlsRef.current?.finishMatchWithReplay()}
         onRestart={onRestart}

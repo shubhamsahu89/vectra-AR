@@ -18,6 +18,7 @@ import { GameHud } from './components/GameHud';
 import { HudLayoutEditor } from './components/HudLayoutEditor';
 import { HudLayoutState, loadHudLayout, saveHudLayout } from './game/hudLayout';
 import { soundFX } from './game/sound';
+import { DirectP2PBridge } from './game/p2p';
 
 export default function App() {
   const initialAutostart =
@@ -78,6 +79,7 @@ export default function App() {
     totalCoverCount: 17,
     activeOpponents: 3,
     connectedPeers: 0,
+    roomPeers: [],
     wsConnected: false,
     lanStatus: 'offline',
     lanError: '',
@@ -148,8 +150,16 @@ export default function App() {
     setGameState('gameover');
   }, []);
 
-  const handleReconnectLan = useCallback(() => {
-    controlsRef.current?.reconnectLan();
+  const handleReconnectLan = useCallback((overrideHost?: string, overrideRoom?: string) => {
+    controlsRef.current?.reconnectLan(overrideHost, overrideRoom);
+  }, []);
+
+  const handleAttachDirectP2P = useCallback((bridge: DirectP2PBridge) => {
+    controlsRef.current?.attachDirectP2P(bridge);
+  }, []);
+
+  const handleDisconnectDirectP2P = useCallback(() => {
+    controlsRef.current?.disconnectDirectP2P();
   }, []);
 
   const handleOpenHudEditor = useCallback(() => {
@@ -254,6 +264,8 @@ export default function App() {
           onOpenHudEditor={handleOpenHudEditor}
           telemetry={telemetry}
           onReconnectLan={handleReconnectLan}
+          onAttachDirectP2P={handleAttachDirectP2P}
+          onDisconnectDirectP2P={handleDisconnectDirectP2P}
           onStartGame={startGame}
         />
       )}
@@ -290,6 +302,9 @@ export default function App() {
           telemetry={telemetry}
           runSummary={runSummary}
           controlsRef={controlsRef}
+          onReconnectLan={handleReconnectLan}
+          onAttachDirectP2P={handleAttachDirectP2P}
+          onDisconnectDirectP2P={handleDisconnectDirectP2P}
           onPauseToggle={handlePauseToggle}
           onRestart={handleRestart}
           onReturnTitle={handleReturnTitle}

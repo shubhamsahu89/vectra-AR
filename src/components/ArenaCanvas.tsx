@@ -31,6 +31,7 @@ import {
 } from '../game/models';
 import { soundFX } from '../game/sound';
 import { resolveLanTarget } from '../game/network';
+import { DirectP2PBridge, MultiplayerTransport } from '../game/p2p';
 import {
   MatchReplayData,
   ReplayActionEvent,
@@ -63,6 +64,7 @@ export interface HudTelemetry {
   totalCoverCount: number;
   activeOpponents: number;
   connectedPeers: number;
+  roomPeers: string[];
   wsConnected: boolean;
   lanStatus: 'connected' | 'connecting' | 'offline' | 'needs-host';
   lanError: string;
@@ -94,7 +96,9 @@ export interface ArenaControlsRef {
   addLookYaw: (deltaYaw: number) => void;
   addLookDelta: (dxPx: number, dyPx: number) => void;
   finishMatchWithReplay: () => void;
-  reconnectLan: () => void;
+  reconnectLan: (overrideHost?: string, overrideRoom?: string) => void;
+  attachDirectP2P: (bridge: DirectP2PBridge) => void;
+  disconnectDirectP2P: () => void;
   resetMatch: () => void;
 }
 
@@ -556,6 +560,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
     // Opponent Combatants (AI Bots in Practice Mode OR Remote Players in Multiplayer)
     const opponents = new Map<string, CombatantState>();
     const opponentMeshes = new Map<string, { group: THREE.Group; key: string }>();
+    const peerNetTargets = new Map<string, { x: number; y: number; z: number; yaw: number; speed: number }>();
 
     function syncOpponentMesh(op: CombatantState) {
       const key = `${op.characterId}:${op.weaponId}:${op.skinId}`;
@@ -597,6 +602,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           scene.remove(entry.group);
           opponentMeshes.delete(id);
           opponents.delete(id);
+          peerNetTargets.delete(id);
         }
       }
     }
@@ -607,11 +613,13 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           scene.remove(entry.group);
           opponentMeshes.delete(id);
           opponents.delete(id);
+          peerNetTargets.delete(id);
         }
       }
       for (const [id, op] of opponents.entries()) {
         if (!op.isBot) {
           opponents.delete(id);
+          peerNetTargets.delete(id);
         }
       }
     }
@@ -676,13 +684,15 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       spawnPracticeBots(propsRef.current.botCount);
     }
 
-    // WebSocket Client for Real-Time Local Network Multiplayer (Auto-Reconnect + Custom LAN Host Support)
-    let ws: WebSocket | null = null;
+    // Multiplayer Transport (WebSocket LAN Server OR Direct P2P Hotspot Bridge)
+    let ws: WebSocket | MultiplayerTransport | null = null;
+    let activeP2PBridge: DirectP2PBridge | null = null;
     let wsConnected = false;
     let lanStatus: 'connected' | 'connecting' | 'offline' | 'needs-host' = 'offline';
     let lanError = '';
     let activeRoomJoined = '';
     let activeWsUrl = '';
+    let applyServerSpawnNextInit = false;
     let lastNetSyncTime = 0;
     let lastPingTime = 0;
     let reconnectTimer: number | null = null;
@@ -696,22 +706,286 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       }
     }
 
-    function scheduleReconnect() {
-      if (disposed) return;
+    function disconnectMultiplayer() {
       clearReconnectTimer();
-      const delay = Math.min(5000, 1400 + reconnectAttempt * 1100);
+      if (ws) {
+        const old = ws;
+        ws = null;
+        if (old.readyState === 1) {
+          try {
+            old.send(JSON.stringify({ type: 'room:leave' }));
+          } catch {}
+        }
+        old.onopen = null;
+        old.onmessage = null;
+        old.onerror = null;
+        old.onclose = null;
+        try {
+          old.close();
+        } catch {}
+      }
+      activeP2PBridge = null;
+      wsConnected = false;
+      activeWsUrl = '';
+      activeRoomJoined = '';
+      lanStatus = 'offline';
+      lanError = '';
+      clearRemotePeers();
+    }
+
+    function scheduleReconnect() {
+      if (disposed || propsRef.current.playMode !== 'multiplayer' || activeP2PBridge) return;
+      clearReconnectTimer();
+      const delay = Math.min(5000, 1200 + reconnectAttempt * 1000);
       reconnectAttempt += 1;
       reconnectTimer = window.setTimeout(() => {
         reconnectTimer = null;
-        if (!disposed) connectWebSocket();
+        if (!disposed && propsRef.current.playMode === 'multiplayer' && !activeP2PBridge) {
+          connectWebSocket();
+        }
       }, delay);
     }
 
-    function connectWebSocket(forceReset = false) {
+    function handleMultiplayerMessage(raw: string) {
+      try {
+        const msg = JSON.parse(raw);
+        if (msg.type === 'room:init') {
+          clearRemotePeers();
+          if (Array.isArray(msg.covers)) {
+            coversState = msg.covers;
+            rebuildCoverMeshes();
+          }
+          if (Array.isArray(msg.players)) {
+            for (const p of msg.players) {
+              if (p.id === localId) {
+                if (applyServerSpawnNextInit) {
+                  applyServerSpawnNextInit = false;
+                  localPlayer.x = typeof p.x === 'number' ? p.x : localPlayer.x;
+                  localPlayer.y = typeof p.y === 'number' ? p.y : 0;
+                  localPlayer.z = typeof p.z === 'number' ? p.z : localPlayer.z;
+                  localPlayer.yaw = typeof p.yaw === 'number' ? p.yaw : localPlayer.yaw;
+                  localPlayer.hp = typeof p.hp === 'number' ? p.hp : localPlayer.maxHp;
+                  localPlayer.maxHp = typeof p.maxHp === 'number' ? p.maxHp : localPlayer.maxHp;
+                  localPlayer.alive = p.alive !== false;
+                }
+                continue;
+              }
+              const peer: CombatantState = {
+                ...p,
+                isBot: false,
+                vx: 0,
+                vz: 0,
+                exhausted: false,
+                ammo: 28,
+                maxAmmo: 28,
+                reloading: false,
+                reloadTimer: 0,
+                respawnTimer: 0,
+                telegraphTimer: 0,
+                dashTimer: 0,
+                hitFlashTimer: 0,
+              };
+              opponents.set(p.id, peer);
+              peerNetTargets.set(p.id, {
+                x: peer.x,
+                y: peer.y || 0,
+                z: peer.z,
+                yaw: peer.yaw || 0,
+                speed: 0,
+              });
+              syncOpponentMesh(peer);
+            }
+          }
+        } else if (
+          msg.type === 'player:joined' ||
+          msg.type === 'player:moved' ||
+          msg.type === 'player:respawned'
+        ) {
+          const p = msg.player;
+          if (p && p.id !== localId) {
+            const existing = opponents.get(p.id);
+            const isTeleport =
+              !existing ||
+              msg.type === 'player:joined' ||
+              msg.type === 'player:respawned' ||
+              Math.hypot((p.x ?? 0) - existing.x, (p.z ?? 0) - existing.z) > 8;
+
+            const prevX = existing?.x ?? p.x ?? 0;
+            const prevZ = existing?.z ?? p.z ?? 0;
+            const moveDist = Math.hypot((p.x ?? 0) - prevX, (p.z ?? 0) - prevZ);
+
+            const updated: CombatantState = {
+              ...(existing || {
+                isBot: false,
+                vx: 0,
+                vz: 0,
+                exhausted: false,
+                ammo: 28,
+                maxAmmo: 28,
+                reloading: false,
+                reloadTimer: 0,
+                respawnTimer: 0,
+                telegraphTimer: 0,
+                dashTimer: 0,
+                hitFlashTimer: 0,
+              }),
+              ...p,
+              isBot: false,
+              // Keep current visual coordinates so 60Hz lerp glides smoothly unless teleport/respawn
+              x: isTeleport ? (p.x ?? 0) : existing.x,
+              y: isTeleport ? (p.y ?? 0) : existing.y,
+              z: isTeleport ? (p.z ?? 0) : existing.z,
+              yaw: isTeleport ? (p.yaw ?? 0) : existing.yaw,
+            };
+
+            peerNetTargets.set(p.id, {
+              x: p.x ?? 0,
+              y: p.y ?? 0,
+              z: p.z ?? 0,
+              yaw: p.yaw ?? 0,
+              speed: isTeleport ? 0 : moveDist * 15,
+            });
+            opponents.set(p.id, updated);
+            syncOpponentMesh(updated);
+            if (msg.type === 'player:joined') {
+              killFeedText = `${updated.name} JOINED ARENA`;
+            }
+          } else if (p && p.id === localId && msg.type === 'player:respawned') {
+            localPlayer.hp = p.hp;
+            localPlayer.maxHp = p.maxHp;
+            localPlayer.shield = 0;
+            localPlayer.burnTimer = 0;
+            localPlayer.burnDps = 0;
+            localPlayer.alive = true;
+            localPlayer.respawnTimer = 0;
+            localPlayer.x = p.x;
+            localPlayer.y = 0;
+            localPlayer.z = p.z;
+            killFeedText = 'RESPAWNED · BACK IN COMBAT';
+          }
+        } else if (msg.type === 'player:left') {
+          const pid = msg.playerId;
+          const gone = opponents.get(pid);
+          if (gone) {
+            killFeedText = `${gone.name} LEFT ROOM`;
+          }
+          opponents.delete(pid);
+          peerNetTargets.delete(pid);
+          const meshEntry = opponentMeshes.get(pid);
+          if (meshEntry) {
+            scene.remove(meshEntry.group);
+            opponentMeshes.delete(pid);
+          }
+        } else if (msg.type === 'combat:fired') {
+          if (msg.origin && msg.dir) {
+            const wId = (msg.weaponId as WeaponId) || 'carbine';
+            const range = wId === 'flamethrower' ? 14 : 24;
+            _vec3A.set(msg.origin.x, msg.origin.y, msg.origin.z);
+            _vec3B.set(
+              msg.origin.x + msg.dir.x * range,
+              msg.origin.y + (msg.dir.y || 0) * range,
+              msg.origin.z + msg.dir.z * range
+            );
+            const skin = SKINS[(msg.skinId as SkinId) || 'obsidian_gold'] || SKINS.obsidian_gold;
+            spawnTracer(_vec3A, _vec3B, wId === 'flamethrower' ? 0xf97316 : skin.emissiveHex);
+            if (wId === 'flamethrower') {
+              spawnParticles(_vec3B.x, Math.max(0.4, _vec3B.y), _vec3B.z, 4, 0xf97316, 4, 1.2);
+            }
+            soundFX.playShot(wId);
+          }
+        } else if (msg.type === 'combat:ultimateTriggered') {
+          const cid = (msg.characterId as CharacterId) || 'vanguard';
+          const cSpec = CHARACTERS[cid] || CHARACTERS.vanguard;
+          shockwaveMesh.position.set(Number(msg.x) || 0, 0.12, Number(msg.z) || 0);
+          shockwaveMesh.scale.set(1, 1, 1);
+          (shockwaveMesh.material as THREE.MeshBasicMaterial).color.setHex(cSpec.primaryColor);
+          shockwaveMesh.visible = true;
+          shockwaveTimer = 0.65;
+          soundFX.playUltimate(cid);
+        } else if (msg.type === 'player:damaged') {
+          if (msg.targetId === localId) {
+            const wasAlive = localPlayer.alive;
+            localPlayer.hp = msg.hp;
+            localPlayer.shield = msg.shield;
+            localPlayer.alive = msg.alive;
+            if (typeof msg.burnDps === 'number' && typeof msg.burnDuration === 'number' && msg.burnDps > 0) {
+              localPlayer.burnDps = msg.burnDps;
+              localPlayer.burnTimer = Math.max(localPlayer.burnTimer ?? 0, msg.burnDuration);
+            } else if (!msg.alive) {
+              localPlayer.burnTimer = 0;
+              localPlayer.burnDps = 0;
+            }
+            cameraShakeTrauma = Math.min(1, cameraShakeTrauma + 0.45);
+            if (wasAlive && !msg.alive) {
+              localPlayer.deaths += 1;
+              localPlayer.respawnTimer = 2.9;
+              recordReplayEvent('player_down', localPlayer.x, localPlayer.z);
+              killFeedText = msg.attackerName
+                ? `ELIMINATED BY ${msg.attackerName} · RESPAWNING IN 2.5S`
+                : 'OPERATIVE DOWN · RESPAWNING IN 2.5S';
+            }
+          } else {
+            const op = opponents.get(msg.targetId);
+            if (op) {
+              const wasAlive = op.alive;
+              op.hp = msg.hp;
+              op.shield = msg.shield;
+              op.alive = msg.alive;
+              if (typeof msg.burnDps === 'number' && typeof msg.burnDuration === 'number' && msg.burnDps > 0) {
+                op.burnDps = msg.burnDps;
+                op.burnTimer = msg.burnDuration;
+              } else if (!msg.alive) {
+                op.burnTimer = 0;
+                op.burnDps = 0;
+              }
+              if (wasAlive && !msg.alive && msg.attackerId === localId) {
+                recordReplayEvent('elim', op.x, op.z, { label: op.name });
+                killFeedText = `ELIMINATED ${op.name} (+150 PTS)`;
+                soundFX.playHit(true);
+              }
+              syncOpponentMesh(op);
+            }
+          }
+          if (msg.attackerId === localId) {
+            if (typeof msg.attackerScore === 'number') localPlayer.score = msg.attackerScore;
+            if (typeof msg.attackerElims === 'number') localPlayer.eliminations = msg.attackerElims;
+          }
+        } else if (msg.type === 'cover:updated') {
+          const cov = coversState.find((c) => c.id === msg.coverId);
+          if (cov) {
+            cov.hp = msg.hp;
+            cov.destroyed = msg.destroyed;
+            if (msg.shatteredNow) {
+              soundFX.playCoverShatter();
+              spawnParticles(cov.x, 1.0, cov.z, 22, 0xf59e0b, 8, 1.3);
+              recordReplayEvent('cover_break', cov.x, cov.z, { coverId: cov.id });
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    function connectWebSocket(forceReset = false, overrideHost?: string, overrideRoom?: string) {
       if (disposed) return;
+      if (propsRef.current.playMode !== 'multiplayer' && overrideHost === undefined) return;
       clearReconnectTimer();
 
-      const target = resolveLanTarget(propsRef.current.lanServerUrl);
+      if (activeP2PBridge && activeP2PBridge.readyState === 1 && !forceReset) {
+        return;
+      }
+      if (activeP2PBridge) {
+        try {
+          activeP2PBridge.close();
+        } catch {}
+        activeP2PBridge = null;
+      }
+
+      const hostInput = overrideHost !== undefined ? overrideHost : propsRef.current.lanServerUrl;
+      const targetRoom = (overrideRoom !== undefined ? overrideRoom : propsRef.current.roomCode) || 'LAN-ALPHA';
+      const target = resolveLanTarget(hostInput);
+
       if (target.needsExplicitHost || !target.wsUrl) {
         if (ws) {
           try { ws.close(); } catch {}
@@ -721,7 +995,21 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         activeWsUrl = '';
         activeRoomJoined = '';
         lanStatus = 'needs-host';
-        lanError = 'Set LAN Host IP (e.g. 192.168.1.10:3000) in Settings';
+        lanError = 'Enter LAN Host IP (e.g. 192.168.1.10:3000) or pair via Direct P2P';
+        clearRemotePeers();
+        return;
+      }
+
+      if (target.mixedContentBlocked) {
+        if (ws) {
+          try { ws.close(); } catch {}
+          ws = null;
+        }
+        wsConnected = false;
+        activeWsUrl = '';
+        activeRoomJoined = '';
+        lanStatus = 'offline';
+        lanError = `HTTPS blocks ws://${target.displayHost} — open http://${target.displayHost} or use APK / Direct P2P`;
         clearRemotePeers();
         return;
       }
@@ -756,143 +1044,12 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           reconnectAttempt = 0;
           lanStatus = 'connected';
           lanError = '';
-          joinRoomOverWs(propsRef.current.roomCode);
+          joinRoomOverWs(targetRoom);
         };
 
         socket.onmessage = (ev) => {
           if (ws !== socket || disposed) return;
-          try {
-            const msg = JSON.parse(String(ev.data));
-            if (msg.type === 'room:init') {
-              clearRemotePeers();
-              if (Array.isArray(msg.covers)) {
-                coversState = msg.covers;
-                rebuildCoverMeshes();
-              }
-              if (Array.isArray(msg.players)) {
-                for (const p of msg.players) {
-                  if (p.id === localId) continue;
-                  const peer: CombatantState = {
-                    ...p,
-                    isBot: false,
-                    vx: 0,
-                    vz: 0,
-                    exhausted: false,
-                    ammo: 28,
-                    maxAmmo: 28,
-                    reloading: false,
-                    reloadTimer: 0,
-                    respawnTimer: 0,
-                    telegraphTimer: 0,
-                    dashTimer: 0,
-                    hitFlashTimer: 0,
-                  };
-                  opponents.set(p.id, peer);
-                  syncOpponentMesh(peer);
-                }
-              }
-            } else if (msg.type === 'player:joined' || msg.type === 'player:moved' || msg.type === 'player:respawned') {
-              const p = msg.player;
-              if (p && p.id !== localId) {
-                const existing = opponents.get(p.id);
-                const updated: CombatantState = {
-                  ...(existing || {
-                    isBot: false,
-                    vx: 0,
-                    vz: 0,
-                    exhausted: false,
-                    ammo: 28,
-                    maxAmmo: 28,
-                    reloading: false,
-                    reloadTimer: 0,
-                    respawnTimer: 0,
-                    telegraphTimer: 0,
-                    dashTimer: 0,
-                    hitFlashTimer: 0,
-                  }),
-                  ...p,
-                  isBot: false,
-                };
-                opponents.set(p.id, updated);
-                syncOpponentMesh(updated);
-              } else if (p && p.id === localId && msg.type === 'player:respawned') {
-                localPlayer.hp = p.hp;
-                localPlayer.maxHp = p.maxHp;
-                localPlayer.alive = true;
-                localPlayer.x = p.x;
-                localPlayer.y = 0;
-                localPlayer.z = p.z;
-              }
-            } else if (msg.type === 'player:left') {
-              const pid = msg.playerId;
-              opponents.delete(pid);
-              const meshEntry = opponentMeshes.get(pid);
-              if (meshEntry) {
-                scene.remove(meshEntry.group);
-                opponentMeshes.delete(pid);
-              }
-            } else if (msg.type === 'combat:fired') {
-              if (msg.origin && msg.dir) {
-                _vec3A.set(msg.origin.x, msg.origin.y, msg.origin.z);
-                _vec3B.set(
-                  msg.origin.x + msg.dir.x * 24,
-                  msg.origin.y + (msg.dir.y || 0) * 24,
-                  msg.origin.z + msg.dir.z * 24
-                );
-                const skin = SKINS[(msg.skinId as SkinId) || 'obsidian_gold'] || SKINS.obsidian_gold;
-                spawnTracer(_vec3A, _vec3B, skin.emissiveHex);
-                soundFX.playShot((msg.weaponId as WeaponId) || 'carbine');
-              }
-            } else if (msg.type === 'combat:ultimateTriggered') {
-              const cid = (msg.characterId as CharacterId) || 'vanguard';
-              const cSpec = CHARACTERS[cid] || CHARACTERS.vanguard;
-              shockwaveMesh.position.set(Number(msg.x) || 0, 0.12, Number(msg.z) || 0);
-              shockwaveMesh.scale.set(1, 1, 1);
-              (shockwaveMesh.material as THREE.MeshBasicMaterial).color.setHex(cSpec.primaryColor);
-              shockwaveMesh.visible = true;
-              shockwaveTimer = 0.65;
-              soundFX.playUltimate(cid);
-            } else if (msg.type === 'player:damaged') {
-              if (msg.targetId === localId) {
-                localPlayer.hp = msg.hp;
-                localPlayer.shield = msg.shield;
-                localPlayer.alive = msg.alive;
-                if (typeof msg.burnDps === 'number' && typeof msg.burnDuration === 'number' && msg.burnDps > 0) {
-                  localPlayer.burnDps = msg.burnDps;
-                  localPlayer.burnTimer = Math.max(localPlayer.burnTimer ?? 0, msg.burnDuration);
-                }
-                cameraShakeTrauma = Math.min(1, cameraShakeTrauma + 0.45);
-              } else {
-                const op = opponents.get(msg.targetId);
-                if (op) {
-                  op.hp = msg.hp;
-                  op.shield = msg.shield;
-                  op.alive = msg.alive;
-                  if (typeof msg.burnDps === 'number' && typeof msg.burnDuration === 'number' && msg.burnDps > 0) {
-                    op.burnDps = msg.burnDps;
-                    op.burnTimer = Math.max(op.burnTimer ?? 0, msg.burnDuration);
-                  }
-                  syncOpponentMesh(op);
-                }
-              }
-              if (msg.attackerId === localId) {
-                if (typeof msg.attackerScore === 'number') localPlayer.score = msg.attackerScore;
-                if (typeof msg.attackerElims === 'number') localPlayer.eliminations = msg.attackerElims;
-              }
-            } else if (msg.type === 'cover:updated') {
-              const cov = coversState.find((c) => c.id === msg.coverId);
-              if (cov) {
-                cov.hp = msg.hp;
-                cov.destroyed = msg.destroyed;
-                if (msg.shatteredNow) {
-                  soundFX.playCoverShatter();
-                  spawnParticles(cov.x, 1.0, cov.z, 22, 0xf59e0b, 8, 1.3);
-                }
-              }
-            }
-          } catch {
-            // ignore
-          }
+          handleMultiplayerMessage(String(ev.data));
         };
 
         socket.onerror = () => {
@@ -917,8 +1074,44 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       }
     }
 
+    function attachDirectP2PBridge(bridge: DirectP2PBridge) {
+      disconnectMultiplayer();
+      activeP2PBridge = bridge;
+      ws = bridge;
+      activeWsUrl = 'p2p://direct';
+      wsConnected = bridge.readyState === 1;
+      lanStatus = bridge.readyState === 1 ? 'connected' : 'connecting';
+      lanError = '';
+
+      bridge.onopen = () => {
+        if (activeP2PBridge !== bridge || disposed) return;
+        wsConnected = true;
+        lanStatus = 'connected';
+        lanError = '';
+        joinRoomOverWs(propsRef.current.roomCode);
+      };
+      bridge.onmessage = (ev) => {
+        if (activeP2PBridge !== bridge || disposed) return;
+        handleMultiplayerMessage(ev.data);
+      };
+      bridge.onerror = () => {
+        if (activeP2PBridge !== bridge || disposed) return;
+        lanError = 'Direct P2P connection error';
+      };
+      bridge.onclose = () => {
+        if (activeP2PBridge !== bridge) return;
+        wsConnected = false;
+        lanStatus = 'offline';
+        lanError = 'Direct P2P link closed';
+      };
+
+      if (bridge.readyState === 1) {
+        joinRoomOverWs(propsRef.current.roomCode);
+      }
+    }
+
     function joinRoomOverWs(room: string) {
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (!ws || ws.readyState !== 1) return;
       const normalized = (room || 'LAN-ALPHA').trim().toUpperCase();
       activeRoomJoined = normalized;
       ws.send(
@@ -927,6 +1120,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           roomId: normalized,
           playerId: localId,
           name: propsRef.current.playerName || 'OPERATIVE',
+          maxHp: propsRef.current.maxHpSetting,
           characterId: propsRef.current.characterId,
           weaponId: propsRef.current.weaponId,
           skinId: propsRef.current.skinId,
@@ -934,7 +1128,9 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       );
     }
 
-    connectWebSocket();
+    if (propsRef.current.playMode === 'multiplayer') {
+      connectWebSocket();
+    }
 
     // Input State
     const keysPressed = new Set<string>();
@@ -1090,12 +1286,14 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
       coversState = createInitialArenaCover();
       rebuildCoverMeshes();
       if (cfg.playMode === 'practice') {
+        disconnectMultiplayer();
         spawnPracticeBots(cfg.botCount);
       } else {
         clearPracticeBots();
+        applyServerSpawnNextInit = true;
         if (ws && wsConnected) {
           joinRoomOverWs(cfg.roomCode);
-        } else {
+        } else if (!activeP2PBridge) {
           connectWebSocket(true);
         }
       }
@@ -1338,6 +1536,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         }
 
         if (hitOpponent) {
+          const isRemoteHuman = !hitOpponent.isBot;
           const dmgRes = applyCombatDamage(hitOpponent, wSpec.damage);
           hitOpponent.hp = dmgRes.hp;
           hitOpponent.shield = dmgRes.shield;
@@ -1369,7 +1568,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
             isFlamethrower ? 1.25 : 0.9
           );
 
-          if (dmgRes.defeatedNow) {
+          if (dmgRes.defeatedNow && !isRemoteHuman) {
             hitOpponent.burnTimer = 0;
             hitOpponent.burnDps = 0;
             localPlayer.eliminations += 1;
@@ -1383,10 +1582,10 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
             spawnParticles(hitOpponent.x, 1.2, hitOpponent.z, 22, 0xef4444, 9, 1.3);
             recordReplayEvent('elim', hitOpponent.x, hitOpponent.z, { label: hitOpponent.name });
           } else {
-            soundFX.playHit(false);
+            soundFX.playHit(dmgRes.defeatedNow);
           }
 
-          if (ws && wsConnected && !hitOpponent.isBot) {
+          if (ws && wsConnected && isRemoteHuman) {
             ws.send(
               JSON.stringify({
                 type: 'combat:hitPlayer',
@@ -1527,9 +1726,20 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           replay: buildReplayData(),
         });
       },
-      reconnectLan: () => {
+      reconnectLan: (overrideHost?: string, overrideRoom?: string) => {
         reconnectAttempt = 0;
-        connectWebSocket(true);
+        connectWebSocket(true, overrideHost, overrideRoom);
+      },
+      attachDirectP2P: (bridge: DirectP2PBridge) => {
+        attachDirectP2PBridge(bridge);
+      },
+      disconnectDirectP2P: () => {
+        if (activeP2PBridge) {
+          disconnectMultiplayer();
+          if (propsRef.current.playMode === 'multiplayer') {
+            connectWebSocket(true);
+          }
+        }
       },
       resetMatch: () => resetMatchState(),
     };
@@ -1682,11 +1892,13 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
 
       const cfg = propsRef.current;
 
-      // Reconnect if custom LAN server URL changed
+      // Reconnect if custom LAN server URL changed (skip while Direct P2P is active)
       if (cfg.lanServerUrl !== prevLanServerUrl) {
         prevLanServerUrl = cfg.lanServerUrl;
-        reconnectAttempt = 0;
-        connectWebSocket(true);
+        if (cfg.playMode === 'multiplayer' && !activeP2PBridge) {
+          reconnectAttempt = 0;
+          connectWebSocket(true);
+        }
       }
 
       // Handle Practice <-> LAN Multiplayer mode switches cleanly
@@ -1694,29 +1906,34 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         prevPlayMode = cfg.playMode;
         if (cfg.playMode === 'multiplayer') {
           clearPracticeBots();
-          if (ws && wsConnected) {
+          if (activeP2PBridge) {
+            if (ws && wsConnected) joinRoomOverWs(cfg.roomCode);
+          } else if (ws && wsConnected) {
             joinRoomOverWs(cfg.roomCode);
           } else {
             connectWebSocket(true);
           }
         } else {
-          if (ws && wsConnected) {
-            ws.send(JSON.stringify({ type: 'room:leave' }));
-            activeRoomJoined = '';
-          }
-          clearRemotePeers();
+          disconnectMultiplayer();
           spawnPracticeBots(cfg.botCount);
         }
       }
 
-      // Sync room code if changed
+      // Sync room code if changed in multiplayer mode
       const normalizedRoom = (cfg.roomCode || 'LAN-ALPHA').trim().toUpperCase();
-      if (ws && wsConnected && normalizedRoom && normalizedRoom !== activeRoomJoined) {
+      if (
+        cfg.playMode === 'multiplayer' &&
+        ws &&
+        wsConnected &&
+        normalizedRoom &&
+        normalizedRoom !== activeRoomJoined &&
+        !activeP2PBridge
+      ) {
         joinRoomOverWs(normalizedRoom);
       }
 
-      // Periodic WebSocket keep-alive ping every 15s
-      if (ws && wsConnected && now - lastPingTime > 15000) {
+      // Periodic WebSocket keep-alive ping every 12s
+      if (ws && wsConnected && now - lastPingTime > 12000) {
         lastPingTime = now;
         try {
           ws.send(JSON.stringify({ type: 'ping' }));
@@ -1795,8 +2012,24 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
         matchElapsedSec += simDt;
         recordReplayFrame();
 
+        // Safety fallback respawn timer if local player died in multiplayer and missed packet
+        if (cfg.playMode === 'multiplayer' && !localPlayer.alive) {
+          localPlayer.respawnTimer -= simDt;
+          if (localPlayer.respawnTimer <= 0) {
+            localPlayer.alive = true;
+            localPlayer.hp = localPlayer.maxHp;
+            localPlayer.shield = 0;
+            localPlayer.burnTimer = 0;
+            localPlayer.burnDps = 0;
+            const angle = Math.random() * Math.PI * 2;
+            localPlayer.x = Math.cos(angle) * 15;
+            localPlayer.z = Math.sin(angle) * 15;
+            killFeedText = 'RESPAWNED · BACK IN COMBAT';
+          }
+        }
+
         // Step burning DoT on local player (if ignited by LAN flamethrower)
-        if (localPlayer.alive && (localPlayer.burnTimer ?? 0) > 0 && simDt > 0) {
+        if (localPlayer.alive && (localPlayer.burnTimer ?? 0) > 0 && simDt > 0 && cfg.playMode === 'practice') {
           const selfBurn = stepBurnEffect(localPlayer, simDt);
           localPlayer.hp = selfBurn.hp;
           localPlayer.shield = selfBurn.shield;
@@ -1818,6 +2051,8 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
               replay: buildReplayData(),
             });
           }
+        } else if (cfg.playMode === 'multiplayer' && (localPlayer.burnTimer ?? 0) > 0) {
+          localPlayer.burnTimer = Math.max(0, (localPlayer.burnTimer ?? 0) - simDt);
         }
 
         // Cooldowns & Timers
@@ -2045,37 +2280,66 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           }
 
           if (op.alive && (op.burnTimer ?? 0) > 0 && simDt > 0) {
-            const burnStep = stepBurnEffect(op, simDt);
-            op.hp = burnStep.hp;
-            op.shield = burnStep.shield;
-            op.alive = burnStep.alive;
-            op.burnTimer = burnStep.burnTimer;
+            if (!op.isBot) {
+              // Multiplayer remote peer: server/host handles authoritative burn damage; render embers locally
+              op.burnTimer = Math.max(0, (op.burnTimer ?? 0) - simDt);
+              if (Math.random() < simDt * 14) {
+                spawnParticles(
+                  op.x + (Math.random() - 0.5) * 0.5,
+                  op.y + 0.9 + Math.random() * 0.6,
+                  op.z + (Math.random() - 0.5) * 0.5,
+                  1,
+                  Math.random() > 0.45 ? 0xf97316 : 0xfef08a,
+                  2.4,
+                  0.95
+                );
+              }
+            } else {
+              const burnStep = stepBurnEffect(op, simDt);
+              op.hp = burnStep.hp;
+              op.shield = burnStep.shield;
+              op.alive = burnStep.alive;
+              op.burnTimer = burnStep.burnTimer;
 
-            if (Math.random() < simDt * 14) {
-              spawnParticles(
-                op.x + (Math.random() - 0.5) * 0.5,
-                op.y + 0.9 + Math.random() * 0.6,
-                op.z + (Math.random() - 0.5) * 0.5,
-                1,
-                Math.random() > 0.45 ? 0xf97316 : 0xfef08a,
-                2.4,
-                0.95
-              );
+              if (Math.random() < simDt * 14) {
+                spawnParticles(
+                  op.x + (Math.random() - 0.5) * 0.5,
+                  op.y + 0.9 + Math.random() * 0.6,
+                  op.z + (Math.random() - 0.5) * 0.5,
+                  1,
+                  Math.random() > 0.45 ? 0xf97316 : 0xfef08a,
+                  2.4,
+                  0.95
+                );
+              }
+
+              if (burnStep.defeatedNow) {
+                op.burnTimer = 0;
+                op.burnDps = 0;
+                op.respawnTimer = 2.6;
+                localPlayer.eliminations += 1;
+                localPlayer.score += 150;
+                localPlayer.ultimateCharge = Math.min(100, localPlayer.ultimateCharge + 24);
+                killFeedText = `BURNED DOWN ${op.name} (+150 PTS)`;
+                soundFX.playHit(true);
+                spawnParticles(op.x, 1.2, op.z, 22, 0xf97316, 8.5, 1.3);
+                recordReplayEvent('elim', op.x, op.z, { label: op.name });
+                syncOpponentMesh(op);
+                continue;
+              }
             }
+          }
 
-            if (burnStep.defeatedNow) {
-              op.burnTimer = 0;
-              op.burnDps = 0;
-              op.respawnTimer = 2.6;
-              localPlayer.eliminations += 1;
-              localPlayer.score += 150;
-              localPlayer.ultimateCharge = Math.min(100, localPlayer.ultimateCharge + 24);
-              killFeedText = `BURNED DOWN ${op.name} (+150 PTS)`;
-              soundFX.playHit(true);
-              spawnParticles(op.x, 1.2, op.z, 22, 0xf97316, 8.5, 1.3);
-              recordReplayEvent('elim', op.x, op.z, { label: op.name });
-              syncOpponentMesh(op);
-              continue;
+          if (!op.isBot && simDt > 0) {
+            const nt = peerNetTargets.get(op.id);
+            if (nt) {
+              const lerpAlpha = Math.min(1, simDt * 14);
+              op.x += (nt.x - op.x) * lerpAlpha;
+              op.y += (nt.y - op.y) * lerpAlpha;
+              op.z += (nt.z - op.z) * lerpAlpha;
+              let yawDiff = ((nt.yaw - op.yaw + Math.PI) % (Math.PI * 2)) - Math.PI;
+              if (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+              op.yaw += yawDiff * lerpAlpha;
             }
           }
 
@@ -2153,12 +2417,13 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           }
 
           syncOpponentMesh(op);
-          // Animate walk cycle on legs
+          // Animate walk cycle on legs (always animate patrolling bots, and remote peers when moving)
           const meshEntry = opponentMeshes.get(op.id);
           if (meshEntry) {
             const lLeg = meshEntry.group.getObjectByName('leftLeg');
             const rLeg = meshEntry.group.getObjectByName('rightLeg');
-            const swing = Math.sin(elapsedTotal * 8 + op.x) * 0.38;
+            const remoteMoving = op.isBot || (peerNetTargets.get(op.id)?.speed ?? 0) > 0.25;
+            const swing = remoteMoving ? Math.sin(elapsedTotal * 8 + op.x) * 0.38 : 0;
             if (lLeg) lLeg.rotation.x = swing;
             if (rLeg) rLeg.rotation.x = -swing;
           }
@@ -2181,24 +2446,20 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           });
         }
 
-        // Broadcast local player state to WebSocket room at 15Hz
-        if (ws && wsConnected && now - lastNetSyncTime > 66) {
+        // Broadcast local player movement/aim/loadout to room at 15Hz (server stays authoritative for HP/score)
+        if (cfg.playMode === 'multiplayer' && ws && wsConnected && now - lastNetSyncTime > 66) {
           lastNetSyncTime = now;
           ws.send(
             JSON.stringify({
               type: 'player:update',
+              name: cfg.playerName || 'OPERATIVE',
               x: Number(localPlayer.x.toFixed(2)),
               y: Number(localPlayer.y.toFixed(2)),
               z: Number(localPlayer.z.toFixed(2)),
               yaw: Number(localPlayer.yaw.toFixed(3)),
-              hp: Math.round(localPlayer.hp),
-              maxHp: localPlayer.maxHp,
-              shield: Math.round(localPlayer.shield),
               stamina: Math.round(localPlayer.stamina),
               ultimateCharge: Math.round(localPlayer.ultimateCharge),
               ultimateActiveTimer: Number(localPlayer.ultimateActiveTimer.toFixed(1)),
-              score: localPlayer.score,
-              eliminations: localPlayer.eliminations,
               characterId: localPlayer.characterId,
               weaponId: localPlayer.weaponId,
               skinId: localPlayer.skinId,
@@ -2276,9 +2537,13 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           if (!c.destroyed) intactCovers++;
         }
         let humanPeers = 0;
+        const roomPeers: string[] = [];
         let liveOpponents = 0;
         for (const op of opponents.values()) {
-          if (!op.isBot) humanPeers++;
+          if (!op.isBot) {
+            humanPeers++;
+            roomPeers.push(op.name);
+          }
           if (op.alive) liveOpponents++;
         }
         cfg.onTelemetry({
@@ -2301,6 +2566,7 @@ export const ArenaCanvas: React.FC<ArenaCanvasProps> = ({
           totalCoverCount: coversState.length,
           activeOpponents: liveOpponents,
           connectedPeers: humanPeers,
+          roomPeers,
           wsConnected,
           lanStatus,
           lanError,

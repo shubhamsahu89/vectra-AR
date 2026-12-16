@@ -42,6 +42,9 @@ interface RoomPlayer {
   deaths: number;
   alive: boolean;
   lastSeen: number;
+  burnDps: number;
+  burnUntil: number;
+  burnAttackerId: string;
 }
 
 interface RoomState {
@@ -82,17 +85,37 @@ function broadcastToRoom(room: RoomState, payload: unknown, excludeId?: string) 
   }
 }
 
+function isPrivateLanIpv4(ip: string): boolean {
+  if (ip.startsWith('192.168.') || ip.startsWith('10.')) return true;
+  if (ip.startsWith('172.')) {
+    const second = Number(ip.split('.')[1]);
+    return second >= 16 && second <= 31;
+  }
+  return false;
+}
+
 function getLocalNetworkIPs(): string[] {
   const nets = os.networkInterfaces();
-  const ips: string[] = [];
+  const preferred: string[] = [];
+  const other: string[] = [];
   for (const name of Object.keys(nets)) {
     for (const net of nets[name] || []) {
       if (net.family === 'IPv4' && !net.internal) {
-        ips.push(net.address);
+        // Skip APIPA / link-local metadata addresses (169.254.x.x) unreachable by Wi-Fi peers
+        if (net.address.startsWith('169.254.')) continue;
+        if (isPrivateLanIpv4(net.address)) {
+          preferred.push(net.address);
+        } else {
+          other.push(net.address);
+        }
       }
     }
   }
-  return ips;
+  preferred.sort((a, b) => {
+    const score = (ip: string) => (ip.startsWith('192.168.') ? 0 : ip.startsWith('10.') ? 1 : 2);
+    return score(a) - score(b);
+  });
+  return [...preferred, ...other];
 }
 
 async function startServer() {
@@ -116,10 +139,12 @@ async function startServer() {
 
   httpServer.on('upgrade', (request, socket, head) => {
     const pathname = request.url ? request.url.split('?')[0] : '';
-    if (pathname === '/ws') {
+    if (pathname === '/ws' || pathname === '/ws/') {
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit('connection', ws, request);
       });
+    } else if (process.env.DISABLE_HMR === 'true' || process.env.NODE_ENV === 'production') {
+      socket.destroy();
     }
   });
 
@@ -131,6 +156,7 @@ async function startServer() {
         playerCount: r.players.size,
         maxHp: r.maxHp,
         staminaPreset: r.staminaPreset,
+        players: Array.from(r.players.values()).map((p) => p.name),
       }));
     return {
       ok: true,
@@ -182,11 +208,94 @@ async function startServer() {
     }
   });
 
+  const scheduleRespawn = (room: RoomState, target: RoomPlayer) => {
+    setTimeout(() => {
+      const respawnTarget = room.players.get(target.id);
+      if (respawnTarget) {
+        const angle = Math.random() * Math.PI * 2;
+        respawnTarget.x = Math.cos(angle) * 16;
+        respawnTarget.z = Math.sin(angle) * 16;
+        respawnTarget.y = 0;
+        respawnTarget.hp = room.maxHp;
+        respawnTarget.maxHp = room.maxHp;
+        respawnTarget.shield = 0;
+        respawnTarget.burnDps = 0;
+        respawnTarget.burnUntil = 0;
+        respawnTarget.alive = true;
+        broadcastToRoom(room, {
+          type: 'player:respawned',
+          player: respawnTarget,
+        });
+      }
+    }, 2500);
+  };
+
+  // Authoritative server-side burn DoT & stale socket cleanup every 500ms
+  setInterval(() => {
+    const now = Date.now();
+    for (const room of rooms.values()) {
+      for (const target of room.players.values()) {
+        if (!target.alive || target.burnUntil <= now || target.burnDps <= 0) continue;
+        const dmg = target.burnDps * 0.5;
+        const shieldAbsorb = Math.min(target.shield, dmg);
+        target.shield = Math.max(0, target.shield - shieldAbsorb);
+        const rem = dmg - shieldAbsorb;
+        target.hp = Math.max(0, Math.round((target.hp - rem) * 10) / 10);
+        const attacker = room.players.get(target.burnAttackerId);
+        if (target.hp <= 0) {
+          target.hp = 0;
+          target.alive = false;
+          target.burnDps = 0;
+          target.burnUntil = 0;
+          target.deaths += 1;
+          if (attacker) {
+            attacker.eliminations += 1;
+            attacker.score += 150;
+            attacker.ultimateCharge = Math.min(100, attacker.ultimateCharge + 30);
+          }
+          scheduleRespawn(room, target);
+        }
+        broadcastToRoom(room, {
+          type: 'player:damaged',
+          targetId: target.id,
+          attackerId: target.burnAttackerId,
+          hp: Math.round(target.hp),
+          shield: Math.round(target.shield),
+          alive: target.alive,
+          burnDps: target.alive ? target.burnDps : 0,
+          burnDuration: target.alive ? Math.max(0, (target.burnUntil - now) / 1000) : 0,
+          attackerScore: attacker?.score,
+          attackerElims: attacker?.eliminations,
+        });
+      }
+    }
+  }, 500);
+
+  // WebSocket protocol heartbeat to evict dead mobile connections cleanly
+  const heartbeatClients = new WeakMap<WebSocket, boolean>();
+  setInterval(() => {
+    for (const client of wss.clients) {
+      if (heartbeatClients.get(client) === false) {
+        client.terminate();
+        continue;
+      }
+      heartbeatClients.set(client, false);
+      if (client.readyState === WebSocket.OPEN) {
+        client.ping();
+      }
+    }
+  }, 20000);
+
   wss.on('connection', (ws) => {
     let currentRoom: RoomState | null = null;
     let currentPlayerId = '';
+    heartbeatClients.set(ws, true);
+    ws.on('pong', () => {
+      heartbeatClients.set(ws, true);
+    });
 
     ws.on('message', (raw) => {
+      heartbeatClients.set(ws, true);
       try {
         const msg = JSON.parse(String(raw));
         if (!msg || typeof msg.type !== 'string') return;
@@ -202,35 +311,53 @@ async function startServer() {
               type: 'player:left',
               playerId: currentPlayerId,
             });
+            if (currentRoom.players.size === 0) {
+              rooms.delete(currentRoom.roomId);
+            }
           }
 
           currentPlayerId = playerId;
           currentRoom = getOrCreateRoom(roomId);
+          // Apply host maxHp if this client is creating/restarting an empty room
+          if (
+            currentRoom.players.size === 0 &&
+            typeof msg.maxHp === 'number' &&
+            [100, 150, 200, 250].includes(msg.maxHp)
+          ) {
+            currentRoom.maxHp = msg.maxHp;
+          }
           currentRoom.clients.set(playerId, ws);
 
-          const spawnAngle = (currentRoom.players.size * Math.PI * 0.5) % (Math.PI * 2);
+          const spawnIdx = currentRoom.players.size;
+          const spawnAngle = (spawnIdx * Math.PI * 0.5) % (Math.PI * 2);
+          const spawnX = Math.cos(spawnAngle) * 16;
+          const spawnZ = Math.sin(spawnAngle) * 16;
+          const spawnYaw = Math.atan2(spawnX, spawnZ); // face center of arena along -Z forward
           const player: RoomPlayer = {
             id: playerId,
-            name: String(msg.name || `OPERATIVE-${playerId.slice(0, 4).toUpperCase()}`),
+            name: String(msg.name || `OPERATIVE-${playerId.slice(0, 4).toUpperCase()}`).slice(0, 16),
             characterId: (msg.characterId as CharacterId) || 'vanguard',
             weaponId: (msg.weaponId as WeaponId) || 'carbine',
             skinId: (msg.skinId as SkinId) || 'obsidian_gold',
-            x: Math.cos(spawnAngle) * 16,
+            x: Number(spawnX.toFixed(2)),
             y: 0,
-            z: Math.sin(spawnAngle) * 16,
-            yaw: spawnAngle + Math.PI,
+            z: Number(spawnZ.toFixed(2)),
+            yaw: Number(spawnYaw.toFixed(3)),
             hp: currentRoom.maxHp,
             maxHp: currentRoom.maxHp,
             shield: 0,
             stamina: 100,
             maxStamina: 100,
-            ultimateCharge: 0,
+            ultimateCharge: 100,
             ultimateActiveTimer: 0,
             score: 0,
             eliminations: 0,
             deaths: 0,
             alive: true,
             lastSeen: Date.now(),
+            burnDps: 0,
+            burnUntil: 0,
+            burnAttackerId: '',
           };
 
           currentRoom.players.set(playerId, player);
@@ -267,6 +394,9 @@ async function startServer() {
               type: 'player:left',
               playerId: currentPlayerId,
             });
+            if (currentRoom.players.size === 0) {
+              rooms.delete(currentRoom.roomId);
+            }
             currentRoom = null;
             currentPlayerId = '';
           }
@@ -289,14 +419,11 @@ async function startServer() {
           if (typeof msg.y === 'number') p.y = msg.y;
           if (typeof msg.z === 'number') p.z = msg.z;
           if (typeof msg.yaw === 'number') p.yaw = msg.yaw;
-          if (typeof msg.hp === 'number') p.hp = msg.hp;
-          if (typeof msg.maxHp === 'number') p.maxHp = msg.maxHp;
-          if (typeof msg.shield === 'number') p.shield = msg.shield;
+          // Note: hp, shield, alive, score, eliminations remain server-authoritative in combat!
           if (typeof msg.stamina === 'number') p.stamina = msg.stamina;
           if (typeof msg.ultimateCharge === 'number') p.ultimateCharge = msg.ultimateCharge;
           if (typeof msg.ultimateActiveTimer === 'number') p.ultimateActiveTimer = msg.ultimateActiveTimer;
-          if (typeof msg.score === 'number') p.score = msg.score;
-          if (typeof msg.eliminations === 'number') p.eliminations = msg.eliminations;
+          if (typeof msg.name === 'string' && msg.name.trim()) p.name = msg.name.trim().slice(0, 16);
           if (msg.characterId) p.characterId = msg.characterId;
           if (msg.weaponId) p.weaponId = msg.weaponId;
           if (msg.skinId) p.skinId = msg.skinId;
@@ -338,32 +465,7 @@ async function startServer() {
             target.shield -= shieldAbsorb;
             const rem = dmg - shieldAbsorb;
             target.hp = Math.max(0, target.hp - rem);
-            if (target.hp === 0) {
-              target.alive = false;
-              target.deaths += 1;
-              if (attacker) {
-                attacker.eliminations += 1;
-                attacker.score += 150;
-                attacker.ultimateCharge = Math.min(100, attacker.ultimateCharge + 35);
-              }
-              setTimeout(() => {
-                if (!currentRoom) return;
-                const respawnTarget = currentRoom.players.get(target.id);
-                if (respawnTarget) {
-                  const angle = Math.random() * Math.PI * 2;
-                  respawnTarget.x = Math.cos(angle) * 16;
-                  respawnTarget.z = Math.sin(angle) * 16;
-                  respawnTarget.hp = currentRoom.maxHp;
-                  respawnTarget.maxHp = currentRoom.maxHp;
-                  respawnTarget.shield = 0;
-                  respawnTarget.alive = true;
-                  broadcastToRoom(currentRoom, {
-                    type: 'player:respawned',
-                    player: respawnTarget,
-                  });
-                }
-              }, 2500);
-            }
+
             const burnDps =
               typeof msg.burnDps === 'number' && msg.burnDps > 0
                 ? Math.min(30, msg.burnDps)
@@ -372,15 +474,39 @@ async function startServer() {
               typeof msg.burnDuration === 'number' && msg.burnDuration > 0
                 ? Math.min(6, msg.burnDuration)
                 : 0;
+
+            if (attacker) {
+              attacker.score += burnDps > 0 ? 12 : 25;
+            }
+
+            if (target.hp <= 0) {
+              target.hp = 0;
+              target.alive = false;
+              target.burnDps = 0;
+              target.burnUntil = 0;
+              target.deaths += 1;
+              if (attacker) {
+                attacker.eliminations += 1;
+                attacker.score += 125;
+                attacker.ultimateCharge = Math.min(100, attacker.ultimateCharge + 35);
+              }
+              scheduleRespawn(currentRoom, target);
+            } else if (burnDps > 0 && burnDuration > 0) {
+              target.burnDps = burnDps;
+              target.burnUntil = Date.now() + burnDuration * 1000;
+              target.burnAttackerId = currentPlayerId;
+            }
+
             broadcastToRoom(currentRoom, {
               type: 'player:damaged',
               targetId: target.id,
               attackerId: currentPlayerId,
-              hp: target.hp,
-              shield: target.shield,
+              attackerName: attacker?.name,
+              hp: Math.round(target.hp),
+              shield: Math.round(target.shield),
               alive: target.alive,
-              burnDps,
-              burnDuration,
+              burnDps: target.alive ? burnDps : 0,
+              burnDuration: target.alive ? burnDuration : 0,
               attackerScore: attacker?.score,
               attackerElims: attacker?.eliminations,
             });
@@ -473,6 +599,9 @@ async function startServer() {
           type: 'player:left',
           playerId: currentPlayerId,
         });
+        if (currentRoom.players.size === 0) {
+          rooms.delete(currentRoom.roomId);
+        }
       }
     });
   });

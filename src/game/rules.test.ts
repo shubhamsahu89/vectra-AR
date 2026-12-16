@@ -16,6 +16,7 @@ import {
 } from './rules';
 import { MatchReplayData, sampleReplayFrameAtTime } from './replay';
 import { HUD_ELEMENT_IDS, getPresetLayout } from './hudLayout';
+import { resolveLanTarget } from './network';
 
 test('stamina system drains on sprint/dash and triggers exhaustion recovery threshold', () => {
   const preset = STAMINA_PRESETS.tactical;
@@ -216,4 +217,23 @@ test('custom HUD layout excludes lookStick and preserves circular fireBtn across
     assert.ok(layout.elements.fireBtn.x >= 0 && layout.elements.fireBtn.x <= 100);
     assert.ok(layout.elements.fireBtn.y >= 0 && layout.elements.fireBtn.y <= 100);
   }
+});
+
+test('resolveLanTarget normalizes bare LAN IPs, full URLs with paths/queries, and ws schemes', () => {
+  const bareIp = resolveLanTarget('192.168.1.42');
+  assert.equal(bareIp.httpBase, 'http://192.168.1.42:3000');
+  assert.equal(bareIp.wsUrl, 'ws://192.168.1.42:3000/ws');
+  assert.equal(bareIp.displayHost, '192.168.1.42:3000');
+  assert.equal(bareIp.needsExplicitHost, false);
+
+  const pastedUrl = resolveLanTarget('http://192.168.43.1:3000/arena?autostart=1#lobby');
+  assert.equal(pastedUrl.httpBase, 'http://192.168.43.1:3000');
+  assert.equal(pastedUrl.wsUrl, 'ws://192.168.43.1:3000/ws');
+
+  const cloudWss = resolveLanTarget('vectra-arena.run.app/room');
+  assert.equal(cloudWss.httpBase, 'https://vectra-arena.run.app');
+  assert.equal(cloudWss.wsUrl, 'wss://vectra-arena.run.app/ws');
+
+  const autoNode = resolveLanTarget('');
+  assert.equal(autoNode.needsExplicitHost, true);
 });

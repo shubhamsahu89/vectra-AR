@@ -12,7 +12,9 @@ import {
 import { PlayMode, HudTelemetry } from './ArenaCanvas';
 import { AndroidApkModal } from './AndroidApkModal';
 import { SettingsModal } from './SettingsModal';
-import { ActiveLanRoom, probeLanServer, resolveLanTarget } from '../game/network';
+import { LanConnectionPanel } from './LanConnectionPanel';
+import { probeLanServer } from '../game/network';
+import { DirectP2PBridge } from '../game/p2p';
 import { HudLayoutState } from '../game/hudLayout';
 
 interface TitleScreenProps {
@@ -44,7 +46,9 @@ interface TitleScreenProps {
   setHudLayout: (next: HudLayoutState) => void;
   onOpenHudEditor: () => void;
   telemetry: HudTelemetry;
-  onReconnectLan: () => void;
+  onReconnectLan: (overrideHost?: string, overrideRoom?: string) => void;
+  onAttachDirectP2P: (bridge: DirectP2PBridge) => void;
+  onDisconnectDirectP2P: () => void;
   onStartGame: () => void;
 }
 
@@ -80,20 +84,14 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   onOpenHudEditor,
   telemetry,
   onReconnectLan,
+  onAttachDirectP2P,
+  onDisconnectDirectP2P,
   onStartGame,
 }) => {
   const [activeTab, setActiveTab] = useState<CustomizerTab>('operative');
   const [lanIps, setLanIps] = useState<string[]>([]);
-  const [activeRooms, setActiveRooms] = useState<ActiveLanRoom[]>([]);
-  const [hostDraft, setHostDraft] = useState<string>(lanServerUrl);
-  const [probing, setProbing] = useState<boolean>(false);
-  const [probeMessage, setProbeMessage] = useState<string>('');
   const [apkModalOpen, setApkModalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-
-  useEffect(() => {
-    setHostDraft(lanServerUrl);
-  }, [lanServerUrl]);
 
   useEffect(() => {
     let cancelled = false;
@@ -101,33 +99,12 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
       if (cancelled) return;
       if (res.ok) {
         setLanIps(res.localIPs);
-        setActiveRooms(res.activeRooms);
       }
     });
     return () => {
       cancelled = true;
     };
   }, [lanServerUrl]);
-
-  const handleConnectLanHost = async () => {
-    const trimmed = hostDraft.trim();
-    setLanServerUrl(trimmed);
-    setProbing(true);
-    setProbeMessage('Testing LAN host...');
-    const res = await probeLanServer(trimmed);
-    setProbing(false);
-    if (res.ok) {
-      setLanIps(res.localIPs);
-      setActiveRooms(res.activeRooms);
-      setProbeMessage('Host reachable! Joining LAN room...');
-      setPlayMode('multiplayer');
-      setTimeout(() => onReconnectLan(), 80);
-    } else {
-      setProbeMessage(res.error || 'Could not reach LAN host.');
-    }
-  };
-
-  const lanTarget = resolveLanTarget(hostDraft);
   const currentChar = CHARACTERS[characterId];
   const currentWeapon = WEAPONS[weaponId];
   const currentSkin = SKINS[skinId];
@@ -238,7 +215,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
               onClick={() => {
                 setPlayMode('multiplayer');
                 setActiveTab('network');
-                onReconnectLan();
+                onReconnectLan(lanServerUrl, roomCode);
               }}
               className={`py-2 px-3 rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                 playMode === 'multiplayer'
@@ -485,109 +462,22 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
 
           {/* Tab 4: Cross-Platform Local Network Multiplayer & AR Setup */}
           {activeTab === 'network' && (
-            <div className="space-y-3">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <label className="block">
-                  <span className="text-xs text-slate-300 block mb-1">Operative Callsign</span>
-                  <input
-                    type="text"
-                    value={playerName}
-                    onChange={(e) => setPlayerName(e.target.value)}
-                    maxLength={16}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-amber-400"
-                  />
-                </label>
-                <label className="block">
-                  <span className="text-xs text-slate-300 block mb-1">Shared LAN Room Code</span>
-                  <input
-                    type="text"
-                    value={roomCode}
-                    onChange={(e) => setRoomCode(e.target.value.toUpperCase())}
-                    maxLength={12}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono-tabular text-sky-300 uppercase focus:outline-none focus:border-sky-400"
-                  />
-                </label>
-              </div>
-
-              {/* LAN Host IP / Server URL (Required on Android APK, optional on web) */}
-              <div className="space-y-1.5">
-                <label className="block">
-                  <span className="text-xs text-slate-300 block mb-1">
-                    LAN Host IP / Server URL (blank = Auto on browser)
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      placeholder="e.g. 192.168.1.15:3000"
-                      value={hostDraft}
-                      onChange={(e) => setHostDraft(e.target.value)}
-                      className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono-tabular text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
-                    />
-                    <button
-                      type="button"
-                      disabled={probing}
-                      onClick={handleConnectLanHost}
-                      className="px-3.5 py-2 rounded-lg bg-sky-400 hover:bg-sky-300 text-slate-950 font-display font-bold text-xs uppercase tracking-wider cursor-pointer whitespace-nowrap"
-                    >
-                      {probing ? 'Testing...' : 'Connect'}
-                    </button>
-                  </div>
-                </label>
-                {probeMessage && (
-                  <div className="text-[11px] text-amber-300 font-medium">{probeMessage}</div>
-                )}
-              </div>
-
-              <div className="p-3 rounded-lg bg-slate-900/90 border border-slate-800 text-xs text-slate-300 space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span>LAN Sync Status:</span>
-                  <span
-                    className={`font-mono-tabular font-semibold ${
-                      telemetry.wsConnected
-                        ? 'text-emerald-400'
-                        : telemetry.lanStatus === 'connecting'
-                          ? 'text-sky-300'
-                          : 'text-amber-400'
-                    }`}
-                  >
-                    {telemetry.wsConnected
-                      ? `Connected · ${telemetry.connectedPeers + 1} in ${roomCode}`
-                      : telemetry.lanStatus === 'needs-host'
-                        ? 'Enter Host IP above'
-                        : telemetry.lanStatus === 'connecting'
-                          ? 'Connecting...'
-                          : telemetry.lanError || 'Not connected'}
-                  </span>
-                </div>
-                <div className="text-[11px] text-slate-400 font-mono-tabular truncate">
-                  Target: {lanTarget.displayHost}
-                </div>
-                {lanIps.length > 0 && (
-                  <div className="text-[11px] text-slate-300 font-mono-tabular truncate">
-                    Same-Wi-Fi Host URL: http://{lanIps[0]}:3000
-                  </div>
-                )}
-                {activeRooms.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                    <span className="text-[11px] text-slate-400">Active Rooms:</span>
-                    {activeRooms.map((r) => (
-                      <button
-                        key={r.roomId}
-                        type="button"
-                        onClick={() => {
-                          setRoomCode(r.roomId);
-                          setPlayMode('multiplayer');
-                          onReconnectLan();
-                        }}
-                        className="px-2 py-0.5 rounded bg-slate-950 border border-sky-500/50 text-[11px] font-mono-tabular text-sky-300 hover:bg-slate-800 cursor-pointer"
-                      >
-                        {r.roomId} ({r.playerCount})
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
+            <LanConnectionPanel
+              playMode={playMode}
+              setPlayMode={setPlayMode}
+              roomCode={roomCode}
+              setRoomCode={setRoomCode}
+              lanServerUrl={lanServerUrl}
+              setLanServerUrl={setLanServerUrl}
+              playerName={playerName}
+              setPlayerName={setPlayerName}
+              telemetry={telemetry}
+              onReconnectLan={onReconnectLan}
+              onAttachDirectP2P={onAttachDirectP2P}
+              onDisconnectDirectP2P={onDisconnectDirectP2P}
+              onLanIpsDiscovered={setLanIps}
+              active={true}
+            />
           )}
 
           {/* Active Loadout Summary Bar + Primary Start CTA */}
@@ -681,6 +571,8 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
         }}
         telemetry={telemetry}
         onReconnectLan={onReconnectLan}
+        onAttachDirectP2P={onAttachDirectP2P}
+        onDisconnectDirectP2P={onDisconnectDirectP2P}
         onBack={() => setSettingsOpen(false)}
         onOpenApkModal={() => {
           setSettingsOpen(false);
