@@ -23,11 +23,22 @@ export function isCapacitorLocalOrigin(): boolean {
   return (host === 'localhost' && port === '') || proto === 'capacitor:' || proto === 'file:';
 }
 
-function isPrivateIpOrLocalHost(hostWithoutPort: string): boolean {
+export function isTailscaleIpv4(ip: string): boolean {
+  const match = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!match) return false;
+  const o1 = Number(match[1]);
+  const o2 = Number(match[2]);
+  return o1 === 100 && o2 >= 64 && o2 <= 127;
+}
+
+function isLocalLanOrTailscaleHost(hostWithoutPort: string): boolean {
   return (
     /^(\d{1,3}\.){3}\d{1,3}$/.test(hostWithoutPort) ||
     /^localhost$/i.test(hostWithoutPort) ||
-    /\.local$/i.test(hostWithoutPort)
+    /\.local$/i.test(hostWithoutPort) ||
+    /\.ts\.net$/i.test(hostWithoutPort) ||
+    // Tailscale MagicDNS short hostnames (e.g. "gaming-pc" or "desktop-123")
+    /^[a-z0-9-]+$/i.test(hostWithoutPort)
   );
 }
 
@@ -45,15 +56,19 @@ export function resolveLanTarget(customServerUrl: string): ResolvedLanTarget {
   const raw = (customServerUrl || envDefault).trim();
 
   if (raw) {
-    // Support full URLs, bare IP:port, bare IP, ws://, wss://, or pasted URLs with query/path
+    // Support full URLs, bare IP:port, Tailscale IPs (100.x.y.z), MagicDNS (pc or pc.tailnet.ts.net), ws://, wss://
     const hasScheme = /^(https?|wss?):\/\//i.test(raw);
     let candidate = raw;
     if (!hasScheme) {
       const hostOnly = raw.split('/')[0].split('?')[0].split('#')[0];
       const hostNoPort = hostOnly.split(':')[0];
-      const isLocal = isPrivateIpOrLocalHost(hostNoPort);
-      const withPort = isLocal && !/:\d+$/.test(hostOnly) ? `${hostOnly}:3000` : hostOnly;
-      candidate = `${isLocal ? 'http' : 'https'}://${withPort}`;
+      const explicitPortMatch = hostOnly.match(/:(\d+)$/);
+      const isLocalOrTailscale = isLocalLanOrTailscaleHost(hostNoPort);
+      const isCustomNonTlsPort = Boolean(explicitPortMatch && explicitPortMatch[1] !== '443');
+      const withPort =
+        isLocalOrTailscale && !explicitPortMatch ? `${hostOnly}:3000` : hostOnly;
+      const scheme = isLocalOrTailscale || isCustomNonTlsPort ? 'http' : 'https';
+      candidate = `${scheme}://${withPort}`;
     }
 
     try {
@@ -115,10 +130,12 @@ export function resolveLanTarget(customServerUrl: string): ResolvedLanTarget {
 
 export async function probeLanServer(
   customServerUrl: string,
-  timeoutMs = 3500
+  timeoutMs = 4500
 ): Promise<{
   ok: boolean;
   localIPs: string[];
+  tailscaleIPs: string[];
+  hostname?: string;
   activeRooms: ActiveLanRoom[];
   appUrl?: string;
   error?: string;
@@ -128,8 +145,10 @@ export async function probeLanServer(
     return {
       ok: false,
       localIPs: [],
+      tailscaleIPs: [],
       activeRooms: [],
-      error: 'Enter LAN Host IP (e.g. 192.168.1.10:3000) or use Direct P2P Hotspot.',
+      error:
+        'Enter LAN / Tailscale Host IP (e.g. 192.168.1.10:3000 or 100.x.y.z:3000) or use Direct P2P.',
     };
   }
 
@@ -137,8 +156,9 @@ export async function probeLanServer(
     return {
       ok: false,
       localIPs: [],
+      tailscaleIPs: [],
       activeRooms: [],
-      error: `Browser HTTPS blocks ws://${target.displayHost}. Open http://${target.displayHost} directly or use the Android APK / Direct P2P.`,
+      error: `Browser HTTPS blocks ws://${target.displayHost}. Open http://${target.displayHost} directly, run "tailscale serve 3000" for an https://*.ts.net URL, or use the Android APK.`,
     };
   }
 
@@ -151,12 +171,20 @@ export async function probeLanServer(
     });
     window.clearTimeout(timer);
     if (!res.ok) {
-      return { ok: false, localIPs: [], activeRooms: [], error: `Server responded HTTP ${res.status}` };
+      return {
+        ok: false,
+        localIPs: [],
+        tailscaleIPs: [],
+        activeRooms: [],
+        error: `Server responded HTTP ${res.status}`,
+      };
     }
     const data = await res.json();
     return {
       ok: true,
       localIPs: Array.isArray(data?.localIPs) ? data.localIPs : [],
+      tailscaleIPs: Array.isArray(data?.tailscaleIPs) ? data.tailscaleIPs : [],
+      hostname: typeof data?.hostname === 'string' ? data.hostname : undefined,
       activeRooms: Array.isArray(data?.activeRooms) ? data.activeRooms : [],
       appUrl: typeof data?.appUrl === 'string' ? data.appUrl : undefined,
     };
@@ -165,8 +193,9 @@ export async function probeLanServer(
     return {
       ok: false,
       localIPs: [],
+      tailscaleIPs: [],
       activeRooms: [],
-      error: `Could not reach ${target.displayHost}. Ensure host is running on same Wi-Fi (port 3000) or use Direct P2P.`,
+      error: `Could not reach ${target.displayHost}. Ensure host is running on same Wi-Fi or Tailscale tailnet (port 3000), or use Direct P2P.`,
     };
   }
 }

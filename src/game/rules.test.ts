@@ -16,7 +16,8 @@ import {
 } from './rules';
 import { MatchReplayData, sampleReplayFrameAtTime } from './replay';
 import { HUD_ELEMENT_IDS, getPresetLayout } from './hudLayout';
-import { resolveLanTarget } from './network';
+import { isTailscaleIpv4, resolveLanTarget } from './network';
+import { encodeCompactDesc, decodeCompactDesc, minifySdp } from './p2p';
 
 test('stamina system drains on sprint/dash and triggers exhaustion recovery threshold', () => {
   const preset = STAMINA_PRESETS.tactical;
@@ -236,4 +237,60 @@ test('resolveLanTarget normalizes bare LAN IPs, full URLs with paths/queries, an
 
   const autoNode = resolveLanTarget('');
   assert.equal(autoNode.needsExplicitHost, true);
+});
+
+test('resolveLanTarget and isTailscaleIpv4 support Tailscale CGNAT IPs, MagicDNS, and tailscale serve HTTPS', () => {
+  assert.equal(isTailscaleIpv4('100.64.0.1'), true);
+  assert.equal(isTailscaleIpv4('100.127.255.254'), true);
+  assert.equal(isTailscaleIpv4('100.63.0.1'), false);
+  assert.equal(isTailscaleIpv4('192.168.1.10'), false);
+
+  const tsIp = resolveLanTarget('100.101.42.8');
+  assert.equal(tsIp.httpBase, 'http://100.101.42.8:3000');
+  assert.equal(tsIp.wsUrl, 'ws://100.101.42.8:3000/ws');
+
+  const shortDns = resolveLanTarget('gaming-pc');
+  assert.equal(shortDns.httpBase, 'http://gaming-pc:3000');
+  assert.equal(shortDns.wsUrl, 'ws://gaming-pc:3000/ws');
+
+  const magicDns = resolveLanTarget('arena-host.tailnet-abc.ts.net');
+  assert.equal(magicDns.httpBase, 'http://arena-host.tailnet-abc.ts.net:3000');
+  assert.equal(magicDns.wsUrl, 'ws://arena-host.tailnet-abc.ts.net:3000/ws');
+
+  const tailscaleServe = resolveLanTarget('https://arena-host.tailnet-abc.ts.net');
+  assert.equal(tailscaleServe.httpBase, 'https://arena-host.tailnet-abc.ts.net');
+  assert.equal(tailscaleServe.wsUrl, 'wss://arena-host.tailnet-abc.ts.net/ws');
+});
+
+test('minifySdp and encodeCompactDesc shrink WebRTC tokens significantly and roundtrip cleanly', async () => {
+  const sampleSdp = [
+    'v=0',
+    'o=- 12345 2 IN IP4 127.0.0.1',
+    's=-',
+    't=0 0',
+    'a=extmap-allow-mixed',
+    'a=msid-semantic: WMS',
+    'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+    'c=IN IP4 0.0.0.0',
+    'a=ice-ufrag:abcd',
+    'a=ice-pwd:supersecretpassword123456',
+    'a=fingerprint:sha-256 AA:BB:CC:DD',
+    'a=setup:actpass',
+    'a=mid:0',
+    'a=sctp-port:5000',
+    'a=candidate:1 1 udp 2122260223 192.168.1.25 54321 typ host',
+    'a=candidate:2 1 tcp 1518280447 192.168.1.25 9 typ host tcptype active',
+    'a=end-of-candidates',
+  ].join('\r\n');
+
+  const slim = minifySdp(sampleSdp);
+  assert.ok(!slim.includes('extmap-allow-mixed'));
+  assert.ok(!slim.includes(' tcp '));
+  assert.ok(slim.includes('192.168.1.25'));
+
+  const encoded = await encodeCompactDesc('VP2C', { type: 'offer', sdp: sampleSdp });
+  assert.ok(encoded.startsWith('VP2C:'));
+  const decoded = await decodeCompactDesc(encoded, 'VP2C', 'VP2PO');
+  assert.equal(decoded.type, 'offer');
+  assert.ok(decoded.sdp?.includes('a=ice-ufrag:abcd'));
 });

@@ -6,7 +6,11 @@ import {
   resolveLanTarget,
   scanCommonLanHosts,
 } from '../game/network';
-import { DirectP2PBridge } from '../game/p2p';
+import {
+  DirectP2PBridge,
+  createShortP2PPairCode,
+  joinByPairCode,
+} from '../game/p2p';
 
 interface LanConnectionPanelProps {
   playMode: PlayMode;
@@ -24,6 +28,15 @@ interface LanConnectionPanelProps {
   onLanIpsDiscovered?: (ips: string[]) => void;
   active?: boolean;
   compact?: boolean;
+}
+
+function generateShortRoomCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < 4; i++) {
+    out += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return out;
 }
 
 export const LanConnectionPanel: React.FC<LanConnectionPanelProps> = ({
@@ -47,22 +60,35 @@ export const LanConnectionPanel: React.FC<LanConnectionPanelProps> = ({
   const [scanning, setScanning] = useState(false);
   const [probeMessage, setProbeMessage] = useState('');
   const [lanIps, setLanIps] = useState<string[]>([]);
+  const [tailscaleIps, setTailscaleIps] = useState<string[]>([]);
+  const [hostName, setHostName] = useState<string>('');
   const [activeRooms, setActiveRooms] = useState<ActiveLanRoom[]>([]);
+  const [copiedLink, setCopiedLink] = useState(false);
 
-  // Direct P2P (WebRTC) pairing state
+  // Direct P2P (Short 6-char Pair Code + Offline Compressed Fallback)
   const [p2pOpen, setP2pOpen] = useState(false);
   const [p2pMode, setP2pMode] = useState<'host' | 'guest'>('host');
+  const [p2pShortCode, setP2pShortCode] = useState('');
   const [p2pInviteOut, setP2pInviteOut] = useState('');
   const [p2pAnswerOut, setP2pAnswerOut] = useState('');
   const [p2pInputCode, setP2pInputCode] = useState('');
   const [p2pBusy, setP2pBusy] = useState(false);
   const [p2pMessage, setP2pMessage] = useState('');
-  const [copiedFlag, setCopiedFlag] = useState<'invite' | 'answer' | null>(null);
+  const [copiedFlag, setCopiedFlag] = useState<'short' | 'invite' | 'answer' | null>(null);
   const p2pBridgeRef = useRef<DirectP2PBridge | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     setHostDraft(lanServerUrl);
   }, [lanServerUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (pollTimerRef.current !== null) {
+        window.clearInterval(pollTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!active) return;
@@ -71,6 +97,8 @@ export const LanConnectionPanel: React.FC<LanConnectionPanelProps> = ({
       if (cancelled) return;
       if (res.ok) {
         setLanIps(res.localIPs);
+        setTailscaleIps(res.tailscaleIPs);
+        setHostName(res.hostname || '');
         onLanIpsDiscovered?.(res.localIPs);
         setActiveRooms(res.activeRooms);
       }
@@ -82,22 +110,67 @@ export const LanConnectionPanel: React.FC<LanConnectionPanelProps> = ({
 
   const target = resolveLanTarget(hostDraft);
 
+  const getSignalHttpBase = (): string => {
+    if (target.httpBase && !target.mixedContentBlocked) {
+      return target.httpBase;
+    }
+    if (typeof window !== 'undefined' && window.location.protocol.startsWith('http')) {
+      if (window.location.hostname !== 'localhost' || window.location.port !== '') {
+        return window.location.origin;
+      }
+    }
+    return '';
+  };
+
+  const buildCrossDeviceJoinUrl = (): string => {
+    const cleanRoom = roomCode.trim().toUpperCase() || 'LAN-ALPHA';
+    let base = '';
+    if (target.httpBase && !target.httpBase.includes('localhost') && !target.httpBase.includes('127.0.0.1')) {
+      base = target.httpBase;
+    } else if (typeof window !== 'undefined') {
+      const { hostname, origin } = window.location;
+      if (hostname === 'localhost' || hostname === '127.0.0.1') {
+        if (lanIps.length > 0) base = `http://${lanIps[0]}:3000`;
+        else if (tailscaleIps.length > 0) base = `http://${tailscaleIps[0]}:3000`;
+        else base = origin;
+      } else if (hostname.includes('ais-dev-')) {
+        base = origin.replace('ais-dev-', 'ais-pre-');
+      } else {
+        base = origin;
+      }
+    }
+    return `${base}/?mode=multiplayer&room=${encodeURIComponent(cleanRoom)}`;
+  };
+
+  const handleCopyPhoneLink = async () => {
+    const url = buildCrossDeviceJoinUrl();
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedLink(true);
+      window.setTimeout(() => setCopiedLink(false), 1800);
+    } catch {
+      setProbeMessage(`Share this link on your Phone / PC: ${url}`);
+    }
+  };
+
   const handleConnectLanHost = async () => {
     const trimmed = hostDraft.trim();
     setLanServerUrl(trimmed);
     setProbing(true);
-    setProbeMessage('Testing LAN host...');
+    setProbeMessage('Testing host...');
     const res = await probeLanServer(trimmed);
     setProbing(false);
     if (res.ok) {
       setLanIps(res.localIPs);
+      setTailscaleIps(res.tailscaleIPs);
+      setHostName(res.hostname || '');
       onLanIpsDiscovered?.(res.localIPs);
       setActiveRooms(res.activeRooms);
-      setProbeMessage('Host reachable! Joining LAN room...');
+      setProbeMessage('Host reachable! Joining room...');
       setPlayMode('multiplayer');
       onReconnectLan(trimmed, roomCode);
     } else {
-      setProbeMessage(res.error || 'Could not reach LAN host.');
+      setProbeMessage(res.error || 'Could not reach host.');
     }
   };
 
@@ -113,15 +186,17 @@ export const LanConnectionPanel: React.FC<LanConnectionPanelProps> = ({
         const res = await probeLanServer(best);
         if (res.ok) {
           setLanIps(res.localIPs);
+          setTailscaleIps(res.tailscaleIPs);
+          setHostName(res.hostname || '');
           onLanIpsDiscovered?.(res.localIPs);
           setActiveRooms(res.activeRooms);
         }
-        setProbeMessage(`Found LAN host at ${best}! Connecting...`);
+        setProbeMessage(`Found host at ${best}! Connecting...`);
         setPlayMode('multiplayer');
         onReconnectLan(best, roomCode);
       } else {
         setProbeMessage(
-          'No PC LAN host found on common Wi-Fi IPs. Enter Host IP manually or use Direct P2P below.'
+          'No PC LAN host found on common Wi-Fi IPs. Enter Host / Tailscale IP or use a 6-Char Pair Code.'
         );
       }
     } finally {
@@ -129,43 +204,80 @@ export const LanConnectionPanel: React.FC<LanConnectionPanelProps> = ({
     }
   };
 
-  const copyText = async (text: string, which: 'invite' | 'answer') => {
+  const copyText = async (text: string, which: 'short' | 'invite' | 'answer') => {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedFlag(which);
       window.setTimeout(() => setCopiedFlag(null), 1600);
     } catch {
-      setP2pMessage('Copy manually from the text box.');
+      setP2pMessage('Copy manually from the box.');
     }
   };
 
   const handleCreateP2PInvite = async () => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
     setP2pBusy(true);
-    setP2pMessage('Creating WebRTC hotspot invite...');
+    setP2pMessage('Creating short pair code...');
+    setP2pShortCode('');
+    setP2pInviteOut('');
     setP2pAnswerOut('');
     try {
       const bridge = new DirectP2PBridge();
       p2pBridgeRef.current = bridge;
-      const invite = await bridge.createHostInvite();
-      setP2pInviteOut(invite);
-      setP2pMessage('Share this Invite Code with the other player, then paste their Reply Code below.');
+      const signalBase = getSignalHttpBase();
+      const { shortCode, offlineToken } = await createShortP2PPairCode(bridge, signalBase);
+
+      if (shortCode && signalBase) {
+        setP2pShortCode(shortCode);
+        setPlayMode('multiplayer');
+        onAttachDirectP2P(bridge);
+        setP2pMessage(
+          `Tell the other player (Phone or PC) to enter code ${shortCode}. Auto-linking...`
+        );
+
+        pollTimerRef.current = window.setInterval(async () => {
+          try {
+            const pollRes = await fetch(
+              `${signalBase}/api/signal/${encodeURIComponent(shortCode)}`
+            );
+            if (!pollRes.ok) return;
+            const pollData = await pollRes.json();
+            if (pollData?.answer && p2pBridgeRef.current === bridge) {
+              if (pollTimerRef.current !== null) {
+                window.clearInterval(pollTimerRef.current);
+                pollTimerRef.current = null;
+              }
+              await bridge.acceptHostAnswer(pollData.answer);
+              setP2pMessage('Phone & Computer linked directly!');
+            }
+          } catch {
+            // keep polling silently
+          }
+        }, 900);
+      } else {
+        setP2pInviteOut(offlineToken);
+        setP2pMessage('Offline mode: share this compact code, then paste the reply below.');
+      }
     } catch (err) {
-      setP2pMessage(err instanceof Error ? err.message : 'Failed to create P2P invite.');
+      setP2pMessage(err instanceof Error ? err.message : 'Failed to create pair code.');
     } finally {
       setP2pBusy(false);
     }
   };
 
-  const handleAcceptP2PAnswer = async () => {
+  const handleAcceptOfflineAnswer = async () => {
     const bridge = p2pBridgeRef.current;
     if (!bridge || !p2pInputCode.trim()) return;
     setP2pBusy(true);
-    setP2pMessage('Linking directly with guest phone...');
+    setP2pMessage('Linking directly...');
     try {
       setPlayMode('multiplayer');
       onAttachDirectP2P(bridge);
       await bridge.acceptHostAnswer(p2pInputCode.trim());
-      setP2pMessage('Direct P2P tunnel negotiated!');
+      setP2pMessage('Devices linked directly!');
     } catch (err) {
       setP2pMessage(err instanceof Error ? err.message : 'Invalid Reply Code.');
     } finally {
@@ -176,42 +288,53 @@ export const LanConnectionPanel: React.FC<LanConnectionPanelProps> = ({
   const handleJoinP2PInvite = async () => {
     if (!p2pInputCode.trim()) return;
     setP2pBusy(true);
-    setP2pMessage('Generating P2P Reply Code...');
+    setP2pMessage('Joining match...');
     try {
       const bridge = new DirectP2PBridge();
       p2pBridgeRef.current = bridge;
       setPlayMode('multiplayer');
       onAttachDirectP2P(bridge);
-      const reply = await bridge.joinFromInvite(p2pInputCode.trim());
-      setP2pAnswerOut(reply);
-      setP2pMessage('Copy this Reply Code and send it back to the Host to open the match.');
+      const signalBase = getSignalHttpBase();
+      const result = await joinByPairCode(bridge, p2pInputCode.trim(), signalBase);
+      if (result.viaShortCode) {
+        setP2pAnswerOut('');
+        setP2pMessage('Handshake sent! Connecting directly to host...');
+      } else if (result.offlineReplyToken) {
+        setP2pAnswerOut(result.offlineReplyToken);
+        setP2pMessage('Send this compact Reply Code to the Host.');
+      }
     } catch (err) {
-      setP2pMessage(err instanceof Error ? err.message : 'Invalid Invite Code.');
+      setP2pMessage(err instanceof Error ? err.message : 'Could not join with that code.');
     } finally {
       setP2pBusy(false);
     }
   };
 
   const handleDisconnectP2P = () => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
     p2pBridgeRef.current = null;
     onDisconnectDirectP2P();
+    setP2pShortCode('');
     setP2pInviteOut('');
     setP2pAnswerOut('');
     setP2pInputCode('');
-    setP2pMessage('Switched back to standard LAN server mode.');
+    setP2pMessage('Switched back to standard Room mode.');
   };
 
   const statusText = telemetry.wsConnected
     ? `Connected · ${telemetry.connectedPeers + 1} in ${roomCode}`
     : telemetry.lanStatus === 'needs-host'
-      ? 'Set Host IP or use Direct P2P'
+      ? 'Set Host IP or use 6-Char Code'
       : telemetry.lanStatus === 'connecting'
         ? 'Connecting...'
         : telemetry.lanError || 'Not connected';
 
   return (
     <div className={compact ? 'space-y-2.5' : 'space-y-3'}>
-      {/* Callsign & Shared Room Code */}
+      {/* Callsign & Shared Room Code + New Short Room + Copy Phone Join Link */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
         <label className="block">
           <span className="text-[11px] text-slate-300 block mb-1">Operative Callsign</span>
@@ -223,28 +346,53 @@ export const LanConnectionPanel: React.FC<LanConnectionPanelProps> = ({
             className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-amber-400"
           />
         </label>
-        <label className="block">
-          <span className="text-[11px] text-slate-300 block mb-1">Shared LAN Room Code</span>
-          <input
-            type="text"
-            value={roomCode}
-            onChange={(e) => setRoomCode(e.target.value.toUpperCase())}
-            maxLength={12}
-            className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono-tabular text-sky-300 uppercase focus:outline-none focus:border-sky-400"
-          />
-        </label>
-      </div>
-
-      {/* LAN Host IP / URL + Connect + Scan Wi-Fi */}
-      <div className="space-y-1.5">
-        <label className="block">
+        <div>
           <span className="text-[11px] text-slate-300 block mb-1">
-            LAN Host IP / Server URL (blank = Auto on browser)
+            Cross-Device Room Code (Phone + PC)
           </span>
           <div className="flex items-center gap-1.5">
             <input
               type="text"
-              placeholder="e.g. 192.168.1.15:3000"
+              value={roomCode}
+              onChange={(e) => setRoomCode(e.target.value.toUpperCase())}
+              maxLength={12}
+              className="flex-1 min-w-0 px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono-tabular text-sky-300 uppercase focus:outline-none focus:border-sky-400"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                const nextCode = generateShortRoomCode();
+                setRoomCode(nextCode);
+                setPlayMode('multiplayer');
+                onReconnectLan(hostDraft.trim(), nextCode);
+              }}
+              title="Generate short 4-character room code"
+              className="px-2.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[11px] font-semibold text-amber-300 whitespace-nowrap cursor-pointer"
+            >
+              4-Char
+            </button>
+            <button
+              type="button"
+              onClick={handleCopyPhoneLink}
+              title="Copy 1-tap join link for Phone or Computer"
+              className="px-2.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-display font-bold text-[11px] uppercase whitespace-nowrap cursor-pointer"
+            >
+              {copiedLink ? 'Copied' : 'Invite Link'}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* LAN / Tailscale Host IP or URL + Connect + Scan Wi-Fi */}
+      <div className="space-y-1.5">
+        <label className="block">
+          <span className="text-[11px] text-slate-300 block mb-1">
+            LAN / Tailscale Host IP or MagicDNS URL (blank = Auto on browser)
+          </span>
+          <div className="flex items-center gap-1.5">
+            <input
+              type="text"
+              placeholder="e.g. 192.168.1.15:3000, 100.x.y.z:3000, or pc.ts.net"
               value={hostDraft}
               onChange={(e) => setHostDraft(e.target.value)}
               className="flex-1 min-w-0 px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs font-mono-tabular text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
@@ -292,10 +440,10 @@ export const LanConnectionPanel: React.FC<LanConnectionPanelProps> = ({
         )}
       </div>
 
-      {/* Live LAN Status, Roster & Active Rooms */}
+      {/* Live Status, Roster & Active Rooms */}
       <div className="p-3 rounded-lg bg-slate-900/90 border border-slate-800 text-xs text-slate-300 space-y-1.5">
         <div className="flex items-center justify-between gap-2">
-          <span>LAN Sync Status:</span>
+          <span>Cross-Device Sync:</span>
           <span
             className={`font-mono-tabular font-semibold text-right ${
               telemetry.wsConnected
@@ -314,7 +462,9 @@ export const LanConnectionPanel: React.FC<LanConnectionPanelProps> = ({
             <span className="text-slate-400">Players in Room: </span>
             <span className="text-emerald-300 font-medium">
               {playerName} (You)
-              {telemetry.roomPeers.length > 0 ? `, ${telemetry.roomPeers.join(', ')}` : ' — waiting for peers'}
+              {telemetry.roomPeers.length > 0
+                ? `, ${telemetry.roomPeers.join(', ')}`
+                : ' — open Invite Link or same Room Code on Phone/PC'}
             </span>
           </div>
         )}
@@ -322,6 +472,13 @@ export const LanConnectionPanel: React.FC<LanConnectionPanelProps> = ({
         {lanIps.length > 0 && (
           <div className="text-[11px] text-slate-300 font-mono-tabular truncate">
             Same-Wi-Fi Host URL: http://{lanIps[0]}:3000
+          </div>
+        )}
+
+        {tailscaleIps.length > 0 && (
+          <div className="text-[11px] text-sky-300 font-mono-tabular truncate">
+            Tailscale Host: http://{tailscaleIps[0]}:3000
+            {hostName ? ` (or ${hostName}:3000)` : ''}
           </div>
         )}
 
@@ -346,21 +503,21 @@ export const LanConnectionPanel: React.FC<LanConnectionPanelProps> = ({
         )}
       </div>
 
-      {/* Collapsible Serverless Phone-to-Phone Direct P2P Pairing */}
+      {/* Collapsible Direct P2P with Short 6-Char Pair Code */}
       <div className="rounded-lg border border-slate-800 bg-slate-950/70">
         <button
           type="button"
           onClick={() => setP2pOpen((v) => !v)}
           className="w-full px-3 py-2 flex items-center justify-between text-left text-[11px] font-semibold text-sky-300 hover:text-sky-200 cursor-pointer"
         >
-          <span>Direct P2P (Phone-to-Phone Hotspot · No PC Server)</span>
+          <span>Quick 6-Char P2P Pair Code (Phone ↔ Computer)</span>
           <span className="font-mono-tabular text-slate-400">{p2pOpen ? 'Hide ▲' : 'Open ▼'}</span>
         </button>
 
         {p2pOpen && (
           <div className="px-3 pb-3 pt-1 border-t border-slate-800/80 space-y-2.5 text-[11px]">
             <p className="text-slate-400 leading-snug">
-              Play 1v1 between two Android phones or laptops on the same Wi-Fi / hotspot without running a server.
+              Pair 1 Phone and 1 Computer directly using a 6-character code — no long text copy-paste needed.
             </p>
 
             <div className="grid grid-cols-2 gap-1.5">
@@ -376,7 +533,7 @@ export const LanConnectionPanel: React.FC<LanConnectionPanelProps> = ({
                     : 'bg-slate-900 border-slate-800 text-slate-400'
                 }`}
               >
-                1. Host Match
+                1. Host (Get Code)
               </button>
               <button
                 type="button"
@@ -390,7 +547,7 @@ export const LanConnectionPanel: React.FC<LanConnectionPanelProps> = ({
                     : 'bg-slate-900 border-slate-800 text-slate-400'
                 }`}
               >
-                2. Join Match
+                2. Join (Enter Code)
               </button>
             </div>
 
@@ -400,61 +557,83 @@ export const LanConnectionPanel: React.FC<LanConnectionPanelProps> = ({
                   type="button"
                   disabled={p2pBusy}
                   onClick={handleCreateP2PInvite}
-                  className="w-full py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 font-display font-bold uppercase tracking-wider cursor-pointer disabled:opacity-60"
+                  className="w-full py-2 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 font-display font-bold uppercase tracking-wider cursor-pointer disabled:opacity-60"
                 >
-                  {p2pBusy ? 'Preparing...' : 'Create P2P Invite Code'}
+                  {p2pBusy ? 'Generating Code...' : 'Generate 6-Char Pair Code'}
                 </button>
-                {p2pInviteOut && (
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      readOnly
-                      value={p2pInviteOut}
-                      className="flex-1 min-w-0 px-2 py-1.5 rounded bg-slate-900 border border-slate-700 font-mono-tabular text-[10px] text-amber-200"
-                    />
+
+                {p2pShortCode && (
+                  <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-900 border border-amber-400/60">
+                    <div>
+                      <div className="text-[10px] text-slate-400 uppercase">Your Pair Code</div>
+                      <div className="text-xl font-mono-tabular font-bold tracking-[0.25em] text-amber-300">
+                        {p2pShortCode}
+                      </div>
+                    </div>
                     <button
                       type="button"
-                      onClick={() => copyText(p2pInviteOut, 'invite')}
-                      className="px-2.5 py-1.5 rounded bg-slate-800 border border-slate-600 text-slate-200 font-semibold cursor-pointer"
+                      onClick={() => copyText(p2pShortCode, 'short')}
+                      className="px-3 py-1.5 rounded bg-slate-800 border border-slate-600 text-slate-100 font-semibold cursor-pointer"
                     >
-                      {copiedFlag === 'invite' ? 'Copied' : 'Copy'}
+                      {copiedFlag === 'short' ? 'Copied' : 'Copy'}
                     </button>
                   </div>
                 )}
-                <div className="flex items-center gap-1.5">
-                  <input
-                    type="text"
-                    placeholder="Paste Guest Reply Code (VP2PA:...)"
-                    value={p2pInputCode}
-                    onChange={(e) => setP2pInputCode(e.target.value)}
-                    className="flex-1 min-w-0 px-2 py-1.5 rounded bg-slate-900 border border-slate-700 font-mono-tabular text-[10px] text-slate-100 placeholder:text-slate-500"
-                  />
-                  <button
-                    type="button"
-                    disabled={p2pBusy || !p2pInputCode.trim()}
-                    onClick={handleAcceptP2PAnswer}
-                    className="px-2.5 py-1.5 rounded bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold uppercase cursor-pointer disabled:opacity-50"
-                  >
-                    Link
-                  </button>
-                </div>
+
+                {/* Offline fallback UI shown ONLY if no signaling server could issue a 6-char code */}
+                {!p2pShortCode && p2pInviteOut && (
+                  <>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        readOnly
+                        value={p2pInviteOut}
+                        className="flex-1 min-w-0 px-2 py-1.5 rounded bg-slate-900 border border-slate-700 font-mono-tabular text-[10px] text-amber-200"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => copyText(p2pInviteOut, 'invite')}
+                        className="px-2.5 py-1.5 rounded bg-slate-800 border border-slate-600 text-slate-200 font-semibold cursor-pointer"
+                      >
+                        {copiedFlag === 'invite' ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        placeholder="Paste Reply Code (VP2D:...)"
+                        value={p2pInputCode}
+                        onChange={(e) => setP2pInputCode(e.target.value)}
+                        className="flex-1 min-w-0 px-2 py-1.5 rounded bg-slate-900 border border-slate-700 font-mono-tabular text-[10px] text-slate-100 placeholder:text-slate-500"
+                      />
+                      <button
+                        type="button"
+                        disabled={p2pBusy || !p2pInputCode.trim()}
+                        onClick={handleAcceptOfflineAnswer}
+                        className="px-2.5 py-1.5 rounded bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold uppercase cursor-pointer disabled:opacity-50"
+                      >
+                        Link
+                      </button>
+                    </div>
+                  </>
+                )}
               </div>
             ) : (
               <div className="space-y-2">
                 <div className="flex items-center gap-1.5">
                   <input
                     type="text"
-                    placeholder="Paste Host Invite Code (VP2PO:...)"
+                    placeholder="Enter 6-Char Code (e.g. K7M9P2)"
                     value={p2pInputCode}
                     onChange={(e) => setP2pInputCode(e.target.value)}
-                    className="flex-1 min-w-0 px-2 py-1.5 rounded bg-slate-900 border border-slate-700 font-mono-tabular text-[10px] text-slate-100 placeholder:text-slate-500"
+                    className="flex-1 min-w-0 px-2.5 py-2 rounded bg-slate-900 border border-slate-700 font-mono-tabular text-xs uppercase text-slate-100 placeholder:text-slate-500 placeholder:normal-case"
                   />
                   <button
                     type="button"
                     disabled={p2pBusy || !p2pInputCode.trim()}
                     onClick={handleJoinP2PInvite}
-                    className="px-2.5 py-1.5 rounded bg-sky-400 hover:bg-sky-300 text-slate-950 font-bold uppercase cursor-pointer disabled:opacity-50"
+                    className="px-3.5 py-2 rounded bg-sky-400 hover:bg-sky-300 text-slate-950 font-bold uppercase cursor-pointer disabled:opacity-50"
                   >
-                    Reply
+                    {p2pBusy ? '...' : 'Join'}
                   </button>
                 </div>
                 {p2pAnswerOut && (
@@ -476,7 +655,7 @@ export const LanConnectionPanel: React.FC<LanConnectionPanelProps> = ({
               </div>
             )}
 
-            {p2pMessage && <div className="text-amber-300">{p2pMessage}</div>}
+            {p2pMessage && <div className="text-amber-300 leading-snug">{p2pMessage}</div>}
 
             {p2pBridgeRef.current && (
               <button
@@ -484,7 +663,7 @@ export const LanConnectionPanel: React.FC<LanConnectionPanelProps> = ({
                 onClick={handleDisconnectP2P}
                 className="text-rose-300 hover:text-rose-200 underline cursor-pointer"
               >
-                Disconnect Direct P2P &amp; Return to LAN Server
+                Disconnect Direct P2P &amp; Return to Room Mode
               </button>
             )}
           </div>

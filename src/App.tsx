@@ -21,16 +21,23 @@ import { soundFX } from './game/sound';
 import { DirectP2PBridge } from './game/p2p';
 
 export default function App() {
-  const initialAutostart =
-    typeof window !== 'undefined' &&
-    new URLSearchParams(window.location.search).get('autostart') === '1';
+  const searchParams =
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  const initialAutostart = searchParams?.get('autostart') === '1';
+  const initialModeParam = searchParams?.get('mode');
+  const initialLanParam = searchParams?.get('lan');
+  const initialRoomParam = searchParams?.get('room')?.trim().toUpperCase();
+  const initialHostParam = searchParams?.get('host')?.trim();
 
   const [gameState, setGameState] = useState<GameState>(
     initialAutostart ? 'playing' : 'title'
   );
-  const [playMode, setPlayMode] = useState<PlayMode>('practice');
-  const [roomCode, setRoomCode] = useState<string>('LAN-ALPHA');
+  const [playMode, setPlayMode] = useState<PlayMode>(
+    initialModeParam === 'multiplayer' || initialLanParam === '1' ? 'multiplayer' : 'practice'
+  );
+  const [roomCode, setRoomCode] = useState<string>(initialRoomParam || 'LAN-ALPHA');
   const [lanServerUrl, setLanServerUrl] = useState<string>(() => {
+    if (initialHostParam) return initialHostParam;
     try {
       return typeof window !== 'undefined'
         ? window.localStorage.getItem('vectra_lan_server_url') || ''

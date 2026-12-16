@@ -85,6 +85,11 @@ function broadcastToRoom(room: RoomState, payload: unknown, excludeId?: string) 
   }
 }
 
+function isTailscaleIpv4(ip: string): boolean {
+  const parts = ip.split('.').map(Number);
+  return parts.length === 4 && parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
+}
+
 function isPrivateLanIpv4(ip: string): boolean {
   if (ip.startsWith('192.168.') || ip.startsWith('10.')) return true;
   if (ip.startsWith('172.')) {
@@ -94,35 +99,46 @@ function isPrivateLanIpv4(ip: string): boolean {
   return false;
 }
 
-function getLocalNetworkIPs(): string[] {
+function getNetworkAddresses(): {
+  localIPs: string[];
+  tailscaleIPs: string[];
+  hostname: string;
+} {
   const nets = os.networkInterfaces();
-  const preferred: string[] = [];
+  const preferredLan: string[] = [];
+  const tailscaleIPs: string[] = [];
   const other: string[] = [];
   for (const name of Object.keys(nets)) {
     for (const net of nets[name] || []) {
       if (net.family === 'IPv4' && !net.internal) {
-        // Skip APIPA / link-local metadata addresses (169.254.x.x) unreachable by Wi-Fi peers
+        // Skip APIPA / link-local metadata addresses (169.254.x.x) unreachable by peers
         if (net.address.startsWith('169.254.')) continue;
-        if (isPrivateLanIpv4(net.address)) {
-          preferred.push(net.address);
+        if (isTailscaleIpv4(net.address)) {
+          tailscaleIPs.push(net.address);
+        } else if (isPrivateLanIpv4(net.address)) {
+          preferredLan.push(net.address);
         } else {
           other.push(net.address);
         }
       }
     }
   }
-  preferred.sort((a, b) => {
+  preferredLan.sort((a, b) => {
     const score = (ip: string) => (ip.startsWith('192.168.') ? 0 : ip.startsWith('10.') ? 1 : 2);
     return score(a) - score(b);
   });
-  return [...preferred, ...other];
+  return {
+    localIPs: [...preferredLan, ...tailscaleIPs, ...other],
+    tailscaleIPs,
+    hostname: os.hostname(),
+  };
 }
 
 async function startServer() {
   const app = express();
   app.use(express.json());
 
-  // Allow cross-origin LAN requests from Android APK (http://localhost) and same-network devices
+  // Allow cross-origin LAN & Tailscale requests from Android APK (http://localhost) and MagicDNS hosts
   app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -143,12 +159,13 @@ async function startServer() {
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit('connection', ws, request);
       });
-    } else if (process.env.DISABLE_HMR === 'true' || process.env.NODE_ENV === 'production') {
+    } else if (process.env.NODE_ENV === 'production') {
       socket.destroy();
     }
   });
 
   const buildNetworkPayload = () => {
+    const netInfo = getNetworkAddresses();
     const activeRooms = Array.from(rooms.values())
       .filter((r) => r.players.size > 0)
       .map((r) => ({
@@ -160,7 +177,9 @@ async function startServer() {
       }));
     return {
       ok: true,
-      localIPs: getLocalNetworkIPs(),
+      localIPs: netInfo.localIPs,
+      tailscaleIPs: netInfo.tailscaleIPs,
+      hostname: netInfo.hostname,
       appUrl: process.env.APP_URL || '',
       activeRooms,
       serverTime: Date.now(),
@@ -173,6 +192,66 @@ async function startServer() {
 
   app.get('/api/network-info', (_req, res) => {
     res.json(buildNetworkPayload());
+  });
+
+  // Short 6-char pairing relay for cross-device Phone <-> Computer WebRTC setup
+  interface SignalEntry {
+    offer: string;
+    answer?: string;
+    createdAt: number;
+  }
+  const p2pSignals = new Map<string, SignalEntry>();
+  const SIGNAL_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const genSignalCode = (): string => {
+    let code = '';
+    for (let i = 0; i < 6; i++) {
+      code += SIGNAL_ALPHABET[Math.floor(Math.random() * SIGNAL_ALPHABET.length)];
+    }
+    return code;
+  };
+  setInterval(() => {
+    const cutoff = Date.now() - 5 * 60 * 1000;
+    for (const [k, v] of p2pSignals.entries()) {
+      if (v.createdAt < cutoff) p2pSignals.delete(k);
+    }
+  }, 60000);
+
+  app.post('/api/signal', (req, res) => {
+    const offer = typeof req.body?.offer === 'string' ? req.body.offer : '';
+    if (!offer || offer.length > 8192) {
+      res.status(400).json({ ok: false, error: 'Invalid offer payload' });
+      return;
+    }
+    let code = genSignalCode();
+    while (p2pSignals.has(code)) code = genSignalCode();
+    p2pSignals.set(code, { offer, createdAt: Date.now() });
+    res.json({ ok: true, code });
+  });
+
+  app.get('/api/signal/:code', (req, res) => {
+    const code = String(req.params.code || '').trim().toUpperCase();
+    const entry = p2pSignals.get(code);
+    if (!entry) {
+      res.status(404).json({ ok: false, error: 'Pair code expired or not found' });
+      return;
+    }
+    res.json({ ok: true, code, offer: entry.offer, answer: entry.answer || null });
+  });
+
+  app.post('/api/signal/:code/answer', (req, res) => {
+    const code = String(req.params.code || '').trim().toUpperCase();
+    const entry = p2pSignals.get(code);
+    if (!entry) {
+      res.status(404).json({ ok: false, error: 'Pair code expired or not found' });
+      return;
+    }
+    const answer = typeof req.body?.answer === 'string' ? req.body.answer : '';
+    if (!answer || answer.length > 8192) {
+      res.status(400).json({ ok: false, error: 'Invalid answer payload' });
+      return;
+    }
+    entry.answer = answer;
+    res.json({ ok: true });
   });
 
   app.get('/api/android-apk-bundle', async (_req, res) => {
@@ -610,7 +689,9 @@ async function startServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        allowedHosts: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { path: '/__vite_hmr' },
+        ws: { server: httpServer, path: '/__vite_hmr' },
       },
       appType: 'spa',
     });

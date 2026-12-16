@@ -46,30 +46,112 @@ interface P2PPlayerRecord {
   burnAttackerId: string;
 }
 
-function encodeToken(prefix: string, payload: unknown): string {
-  const json = JSON.stringify(payload);
-  const bytes = new TextEncoder().encode(json);
+export function minifySdp(sdp: string): string {
+  const lines = sdp.split(/\r?\n/).filter(Boolean);
+  const kept: string[] = [];
+  let hasIpv4Candidate = false;
+  for (const line of lines) {
+    if (line.startsWith('a=candidate:') && /\s\d{1,3}(?:\.\d{1,3}){3}\s/.test(line)) {
+      hasIpv4Candidate = true;
+      break;
+    }
+  }
+  for (const line of lines) {
+    if (
+      line.startsWith('v=') ||
+      line.startsWith('o=') ||
+      line.startsWith('s=') ||
+      line.startsWith('t=') ||
+      line.startsWith('m=') ||
+      line.startsWith('c=') ||
+      line.startsWith('a=ice-ufrag:') ||
+      line.startsWith('a=ice-pwd:') ||
+      line.startsWith('a=ice-options:') ||
+      line.startsWith('a=fingerprint:') ||
+      line.startsWith('a=setup:') ||
+      line.startsWith('a=mid:') ||
+      line.startsWith('a=sctp-port:') ||
+      line.startsWith('a=max-message-size:') ||
+      line.startsWith('a=group:') ||
+      line.startsWith('a=end-of-candidates')
+    ) {
+      kept.push(line);
+    } else if (line.startsWith('a=candidate:')) {
+      // Keep UDP candidates; drop redundant TCP/mDNS clutter when IPv4 UDP is available
+      if (line.includes(' udp ') && (!hasIpv4Candidate || !line.includes('.local '))) {
+        kept.push(line);
+      }
+    }
+  }
+  return kept.join('\r\n') + '\r\n';
+}
+
+function toBase64Url(bytes: Uint8Array): string {
   let bin = '';
   for (let i = 0; i < bytes.length; i++) {
     bin += String.fromCharCode(bytes[i]);
   }
-  return `${prefix}:${btoa(bin)}`;
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-function decodeToken<T>(token: string, expectedPrefix: string): T {
-  const trimmed = token.trim();
-  const prefixWithColon = `${expectedPrefix}:`;
-  if (!trimmed.startsWith(prefixWithColon)) {
-    throw new Error(`Expected ${expectedPrefix} code`);
-  }
-  const b64 = trimmed.slice(prefixWithColon.length);
-  const bin = atob(b64);
+function fromBase64Url(b64url: string): Uint8Array {
+  const b64 = b64url.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = b64.length % 4 ? '='.repeat(4 - (b64.length % 4)) : '';
+  const bin = atob(b64 + pad);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) {
     bytes[i] = bin.charCodeAt(i);
   }
-  const json = new TextDecoder().decode(bytes);
-  return JSON.parse(json) as T;
+  return bytes;
+}
+
+export async function encodeCompactDesc(
+  prefix: string,
+  desc: RTCSessionDescriptionInit
+): Promise<string> {
+  const slim: RTCSessionDescriptionInit = {
+    type: desc.type,
+    sdp: desc.sdp ? minifySdp(desc.sdp) : '',
+  };
+  const jsonBytes = new TextEncoder().encode(JSON.stringify(slim));
+  if (typeof CompressionStream !== 'undefined') {
+    const cs = new CompressionStream('deflate-raw');
+    const writer = cs.writable.getWriter();
+    await writer.write(jsonBytes);
+    await writer.close();
+    const compressed = new Uint8Array(await new Response(cs.readable).arrayBuffer());
+    return `${prefix}:${toBase64Url(compressed)}`;
+  }
+  return `${prefix}J:${toBase64Url(jsonBytes)}`;
+}
+
+export async function decodeCompactDesc(
+  token: string,
+  compactPrefix: string,
+  legacyPrefix: string
+): Promise<RTCSessionDescriptionInit> {
+  const trimmed = token.trim();
+  if (trimmed.startsWith(`${legacyPrefix}:`)) {
+    const raw = fromBase64Url(trimmed.slice(legacyPrefix.length + 1));
+    return JSON.parse(new TextDecoder().decode(raw)) as RTCSessionDescriptionInit;
+  }
+  if (trimmed.startsWith(`${compactPrefix}J:`)) {
+    const raw = fromBase64Url(trimmed.slice(compactPrefix.length + 2));
+    return JSON.parse(new TextDecoder().decode(raw)) as RTCSessionDescriptionInit;
+  }
+  if (trimmed.startsWith(`${compactPrefix}:`)) {
+    const compressed = fromBase64Url(trimmed.slice(compactPrefix.length + 1));
+    if (typeof DecompressionStream !== 'undefined') {
+      const ds = new DecompressionStream('deflate-raw');
+      const writer = ds.writable.getWriter();
+      await writer.write(new Uint8Array(compressed));
+      await writer.close();
+      const raw = new Uint8Array(await new Response(ds.readable).arrayBuffer());
+      return JSON.parse(new TextDecoder().decode(raw)) as RTCSessionDescriptionInit;
+    }
+    throw new Error('DecompressionStream unavailable in this browser');
+  }
+  throw new Error(`Invalid pair code (expected 6-char code or ${compactPrefix}: token)`);
 }
 
 async function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 1800): Promise<void> {
@@ -92,11 +174,12 @@ async function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 1800): Pro
 
 const RTC_CONFIG: RTCConfiguration = {
   iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+  iceCandidatePoolSize: 2,
 };
 
 /**
  * Serverless WebRTC DataChannel transport so two phones or laptops on the same
- * Wi-Fi / mobile hotspot can play 1v1 multiplayer without running a Node.js host.
+ * Wi-Fi / mobile hotspot / Tailscale tailnet can play 1v1 multiplayer without running a Node.js host.
  * Implements the exact same JSON room protocol as `server.ts`.
  */
 export class DirectP2PBridge implements MultiplayerTransport {
@@ -130,18 +213,18 @@ export class DirectP2PBridge implements MultiplayerTransport {
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    await waitForIceGathering(pc, 1600);
+    await waitForIceGathering(pc, 2400);
     if (!pc.localDescription) {
       throw new Error('Failed to generate P2P invite');
     }
-    return encodeToken('VP2PO', pc.localDescription);
+    return encodeCompactDesc('VP2C', pc.localDescription);
   }
 
   async acceptHostAnswer(answerCode: string): Promise<void> {
     if (!this.pc || !this.isHost) {
       throw new Error('Create a P2P Host Invite first');
     }
-    const desc = decodeToken<RTCSessionDescriptionInit>(answerCode, 'VP2PA');
+    const desc = await decodeCompactDesc(answerCode, 'VP2D', 'VP2PA');
     await this.pc.setRemoteDescription(new RTCSessionDescription(desc));
   }
 
@@ -149,7 +232,7 @@ export class DirectP2PBridge implements MultiplayerTransport {
     this.cleanupPeer();
     this.isHost = false;
     this.readyState = 0;
-    const offerDesc = decodeToken<RTCSessionDescriptionInit>(inviteCode, 'VP2PO');
+    const offerDesc = await decodeCompactDesc(inviteCode, 'VP2C', 'VP2PO');
 
     const pc = new RTCPeerConnection(RTC_CONFIG);
     this.pc = pc;
@@ -162,11 +245,11 @@ export class DirectP2PBridge implements MultiplayerTransport {
     await pc.setRemoteDescription(new RTCSessionDescription(offerDesc));
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
-    await waitForIceGathering(pc, 1600);
+    await waitForIceGathering(pc, 2400);
     if (!pc.localDescription) {
       throw new Error('Failed to generate P2P reply');
     }
-    return encodeToken('VP2PA', pc.localDescription);
+    return encodeCompactDesc('VP2D', pc.localDescription);
   }
 
   private bindPeerState(pc: RTCPeerConnection) {
@@ -508,4 +591,63 @@ export class DirectP2PBridge implements MultiplayerTransport {
       });
     }
   }
+}
+
+export async function createShortP2PPairCode(
+  bridge: DirectP2PBridge,
+  signalHttpBase: string
+): Promise<{ shortCode: string | null; offlineToken: string }> {
+  const offlineToken = await bridge.createHostInvite();
+  if (!signalHttpBase) {
+    return { shortCode: null, offlineToken };
+  }
+  try {
+    const res = await fetch(`${signalHttpBase}/api/signal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ offer: offlineToken }),
+    });
+    if (!res.ok) return { shortCode: null, offlineToken };
+    const data = await res.json();
+    if (data?.ok && typeof data?.code === 'string') {
+      return { shortCode: data.code, offlineToken };
+    }
+  } catch {
+    // Fallback to compact offline token when signaling server is unreachable
+  }
+  return { shortCode: null, offlineToken };
+}
+
+export async function joinByPairCode(
+  bridge: DirectP2PBridge,
+  rawInput: string,
+  signalHttpBase: string
+): Promise<{ viaShortCode: boolean; offlineReplyToken?: string }> {
+  const cleaned = rawInput.trim();
+  // Short 4-8 character alphanumeric pair code
+  if (/^[a-z0-9]{4,8}$/i.test(cleaned)) {
+    if (!signalHttpBase) {
+      throw new Error('Set a reachable Host/App URL to use 6-char codes, or paste a VP2C: offline code.');
+    }
+    const code = cleaned.toUpperCase();
+    const res = await fetch(`${signalHttpBase}/api/signal/${encodeURIComponent(code)}`);
+    const data = await res.json();
+    if (!res.ok || !data?.offer) {
+      throw new Error(data?.error || 'Pair code expired or not found');
+    }
+    const reply = await bridge.joinFromInvite(data.offer);
+    const postRes = await fetch(`${signalHttpBase}/api/signal/${encodeURIComponent(code)}/answer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ answer: reply }),
+    });
+    if (!postRes.ok) {
+      throw new Error('Failed to send P2P handshake to host');
+    }
+    return { viaShortCode: true };
+  }
+
+  // Offline compact/legacy token fallback
+  const offlineReplyToken = await bridge.joinFromInvite(cleaned);
+  return { viaShortCode: false, offlineReplyToken };
 }
